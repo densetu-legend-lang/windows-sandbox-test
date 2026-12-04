@@ -1,21 +1,22 @@
-name: Windows synthetic smoke
+name: Windows synthetic probe
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/windows-smoke.yml']
+    paths: ['probe.py']
+
 permissions: {}
+
 jobs:
-  smoke:
+  probe:
     runs-on: windows-2025
     timeout-minutes: 3
     steps:
-      - name: Windows environment check
+      - name: Run synthetic probe
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Get-CimInstance Win32_OperatingSystem |
-            Select-Object Caption, BuildNumber
-          Get-Service BFE,MpsSvc
-          python --version
-          python -c "import os,ctypes; assert os.name=='nt'; print('WINDOWS_PASS'); print('AppContainer:',hasattr(ctypes.windll.userenv,'CreateAppContainerProfile')); print('WFP:',hasattr(ctypes.windll.fwpuclnt,'FwpmEngineOpen0'))"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $url = "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_SHA/probe.py"
+          Invoke-WebRequest -Uri $url -OutFile probe.py
+          Get-FileHash probe.py -Algorithm SHA256
+          python probe.py
+          exit $LASTEXITCODE
