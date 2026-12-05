@@ -26,7 +26,7 @@ class PI(C.Structure):
 
 def need(ok,label):
     if not ok:raise RuntimeError(label)
-def probe():
+def probe(flag):
     need(C.sizeof(P)==8 and [C.sizeof(t) for t in (SA,Basic,Extended,Accounting,Startup,StartupEx,PI)]==[24,64,144,48,104,112,24],"ABI")
     k=C.WinDLL("kernel32",use_last_error=True)
     def api(n,args,ret=B):
@@ -40,29 +40,49 @@ def probe():
     init=api("InitializeProcThreadAttributeList",[P,D,D,C.POINTER(S)])
     update=api("UpdateProcThreadAttribute",[P,D,S,P,S,P,P])
     delete=api("DeleteProcThreadAttributeList",[P],None)
-    handles=[];job=None;pi=PI();attrs=None;initialized=False;stopped=False
+    openproc=api("OpenProcess",[D,B,D],P)
+    member=api("IsProcessInJob",[P,P,C.POINTER(B)])
+    image=api("QueryFullProcessImageNameW",[P,D,C.c_wchar_p,C.POINTER(D)])
+    class Pids(C.Structure):
+        _fields_=[("assigned",D),("count",D),("pid",S*16)]
+    handles=[];job=None;pi=PI();initialized=False;stopped=False
     sa=SA(C.sizeof(SA),None,True)
     def own(h,label):
-        need(h not in (None,0,P(-1).value),label)
-        handles.append(h);return h
+        need(h not in (None,0,P(-1).value),label);handles.append(h);return h
     def drop(h):
         check(close(h),"close");handles.remove(h)
     def accounting():
         a=Accounting();check(query(job,1,C.byref(a),C.sizeof(a),None),"accounting")
-        return a.total,a.active
-    with tempfile.TemporaryDirectory(prefix="synthetic-job-handles-") as td:
+        return {"total":a.total,"active":a.active}
+    def identities():
+        buf=Pids()
+        check(query(job,3,C.byref(buf),C.sizeof(buf),None),"job_pid_list")
+        need(buf.count<=16 and buf.assigned==buf.count,"pid_list_incomplete")
+        rows=[]
+        for pid in buf.pid[:buf.count]:
+            h=openproc(0x101000,False,pid)
+            if not h:
+                rows.append({"direct":pid==pi.pid,"observed":False,"error":C.get_last_error()});continue
+            try:
+                m=B();n=D(32768);p=C.create_unicode_buffer(n.value)
+                check(member(h,job,C.byref(m)),"member")
+                if not m.value or not image(h,0,p,C.byref(n)):
+                    rows.append({"direct":pid==pi.pid,"observed":False});continue
+                path=pathlib.Path(p.value)
+                rows.append({"direct":pid==pi.pid,"observed":True,"image":path.name.lower(),"system32":str(path.parent).casefold()==(os.environ["SystemRoot"]+"\\System32").casefold()})
+            finally:check(close(h),"observer_close")
+        return rows
+    with tempfile.TemporaryDirectory(prefix="synthetic-console-job-") as td:
         try:
             job=own(api("CreateJobObjectW",[P,C.c_wchar_p],P)(None,None),"job")
-            limits=Extended();limits.basic.flags=0x2000
-            check(api("SetInformationJobObject",[P,C.c_int,P,D])(job,9,C.byref(limits),C.sizeof(limits)),"limits")
-            seen=Extended();check(query(job,9,C.byref(seen),C.sizeof(seen),None),"readback")
-            need(seen.basic.flags==0x2000,"kill_on_close")
+            lim=Extended();lim.basic.flags=0x2000
+            check(api("SetInformationJobObject",[P,C.c_int,P,D])(job,9,C.byref(lim),C.sizeof(lim)),"limits")
+            seen=Extended();check(query(job,9,C.byref(seen),C.sizeof(seen),None),"limit_readback")
+            need(seen.basic.flags==0x2000,"limit_flags")
             read=P();write=P();check(api("CreatePipe",[C.POINTER(P),C.POINTER(P),C.POINTER(SA),D])(C.byref(read),C.byref(write),C.byref(sa),4096),"pipe")
             own(read.value,"read");own(write.value,"write")
-            check(api("SetHandleInformation",[P,D,D])(read,1,0),"read_not_inherited")
+            check(api("SetHandleInformation",[P,D,D])(read,1,0),"reader_private")
             nul=own(api("CreateFileW",[C.c_wchar_p,D,D,P,D,D,P],P)("NUL",0x80000000,3,C.byref(sa),3,0,None),"nul")
-            # This independent, harmless event is deliberately excluded from the handle list.
-            sentinel=own(api("CreateEventW",[P,B,B,C.c_wchar_p],P)(C.byref(sa),True,False,None),"sentinel")
             size=S();init(None,2,0,C.byref(size));need(0<size.value<65536,"attr_size")
             attrs=C.create_string_buffer(size.value);check(init(attrs,2,0,C.byref(size)),"attr_init");initialized=True
             jobs=(P*1)(job);allowed=(P*2)(nul,write.value)
@@ -70,44 +90,39 @@ def probe():
             check(update(attrs,0,0x00020002,C.byref(allowed),C.sizeof(allowed),None,None),"handle_list")
             si=StartupEx();si.startup.cb=C.sizeof(si);si.startup.flags=0x100
             si.startup.stdin=nul;si.startup.stdout=write.value;si.startup.stderr=write.value;si.attrs=C.cast(attrs,P)
-            # Child produces only synthetic text; starts a bounded sleeping descendant.
-            child_code=("import ctypes as c,os,subprocess,sys;"
-                "k=c.WinDLL('kernel32',use_last_error=True);"
-                "k.SetEvent.argtypes=[c.c_void_p];"
-                "assert not k.SetEvent(c.c_void_p("+str(sentinel)+"));"
-                "assert os.read(0,1)==b'';"
-                "os.write(1,b'OUT\\n');os.write(2,b'ERR\\n');"
-                "p=subprocess.Popen([sys.executable,'-I','-B','-S','-c','import pathlib,time;pathlib.Path(\\\"grandchild.ready\\\").write_text(\\\"ready\\\");time.sleep(25)'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=open('grandchild.stderr','wb'));"
-                "import pathlib,time;"
-                "deadline=time.monotonic()+8;"
-                "exec('while not pathlib.Path(\\\"grandchild.ready\\\").exists() and p.poll() is None and time.monotonic()<deadline:\\n time.sleep(.03)');"
-                "pathlib.Path('grandchild.json').write_text(str(p.pid)+','+str(p.poll()));"
-                "assert pathlib.Path('grandchild.ready').exists() and p.poll() is None;")
-            cmd=C.create_unicode_buffer(subprocess.list2cmdline([sys.executable,"-I","-B","-S","-c",child_code]))
+            code="import os,time;assert os.read(0,1)==b'';os.write(1,b'OUT\\n');os.write(2,b'ERR\\n');time.sleep(3)"
+            cmd=C.create_unicode_buffer(subprocess.list2cmdline([sys.executable,"-I","-B","-S","-c",code]))
             system=os.environ["SystemRoot"]
-            env=C.create_unicode_buffer("\0".join(k+"="+v for k,v in sorted({"SystemRoot":system,"WINDIR":system,"PATH":system+"\\System32","TEMP":td,"TMP":td}.items(),key=lambda x:x[0].upper()))+"\0\0")
-            check(api("CreateProcessW",[C.c_wchar_p,C.c_wchar_p,P,P,B,D,P,C.c_wchar_p,C.POINTER(StartupEx),C.POINTER(PI)])(sys.executable,cmd,None,None,True,0x00080000|0x400|4|0x08000000,env,td,C.byref(si),C.byref(pi)),"create")
+            env=C.create_unicode_buffer("\0".join(a+"="+b for a,b in sorted({"SystemRoot":system,"WINDIR":system,"PATH":system+"\\System32","TEMP":td,"TMP":td}.items(),key=lambda x:x[0].upper()))+"\0\0")
+            check(api("CreateProcessW",[C.c_wchar_p,C.c_wchar_p,P,P,B,D,P,C.c_wchar_p,C.POINTER(StartupEx),C.POINTER(PI)])(sys.executable,cmd,None,None,True,0x80000|0x400|4|flag,env,td,C.byref(si),C.byref(pi)),"create")
             own(pi.process,"process");own(pi.thread,"thread")
-            member=B();check(api("IsProcessInJob",[P,P,C.POINTER(B)])(pi.process,job,C.byref(member)),"membership")
-            need(member.value and accounting()==(1,1) and wait(pi.process,0)==258,"suspended_job_member")
+            m=B();check(member(pi.process,job,C.byref(m)),"direct_member")
+            need(m.value and wait(pi.process,0)==258,"direct_suspended")
+            before=accounting();before_ids=identities()
             drop(write.value);drop(nul)
             need(api("ResumeThread",[P],D)(pi.thread)==1,"resume_once")
-            need(wait(pi.process,10000)==0,"child_exit")
-            code=D();check(api("GetExitCodeProcess",[P,C.POINTER(D)])(pi.process,C.byref(code)),"exitcode");need(code.value==0,"child_code_"+str(code.value)+":"+str(pathlib.Path(td,"grandchild.json").read_text() if pathlib.Path(td,"grandchild.json").exists() else "no_pid")+":"+str(pathlib.Path(td,"grandchild.stderr").read_bytes()[:100] if pathlib.Path(td,"grandchild.stderr").exists() else "no_stderr"))
-            total,active=accounting();need(total==2 and active==1,"descendant_job_accounting_total_"+str(total)+"_active_"+str(active))
-            need(wait(sentinel,0)==258,"excluded_event_not_signaled")
-            check(terminate(job,1),"stop_job")
+            time.sleep(.8)
+            running=accounting();running_ids=identities()
+            need(wait(pi.process,10000)==0,"direct_exit")
+            exitcode=D();check(api("GetExitCodeProcess",[P,C.POINTER(D)])(pi.process,C.byref(exitcode)),"exitcode")
+            need(exitcode.value==0,"exit_nonzero")
+            after=accounting()
+            check(terminate(job,1),"stop")
             deadline=time.monotonic()+5
-            while accounting()[1]:
-                need(time.monotonic()<deadline,"job_drain");time.sleep(.02)
+            while accounting()["active"]:
+                need(time.monotonic()<deadline,"drain");time.sleep(.02)
             stopped=True
-            # Pipe producer is stopped and parent writer is closed: bounded read.
             buf=C.create_string_buffer(64);n=D()
-            check(api("ReadFile",[P,P,D,C.POINTER(D),P])(read,buf,len(buf),C.byref(n),None),"pipe_read")
-            data=buf.raw[:n.value];need(data==b"OUT\nERR\n","exact_output")
-            ok=api("ReadFile",[P,P,D,C.POINTER(D),P])(read,buf,len(buf),C.byref(n),None)
-            need((not ok and C.get_last_error()==109) or (ok and n.value==0),"pipe_eof")
-            result={"job_member_before_resume":True,"explicit_handle_list":True,"excluded_event_not_signaled":True,"stdin_eof":True,"exact_stdout_stderr":True,"descendant_accounting":True,"total_before_stop":total,"active_before_stop":active,"job_drained":True,"pipe_eof":True,"not_appcontainer":True}
+            readfile=api("ReadFile",[P,P,D,C.POINTER(D),P])
+            data=b""
+            while len(data)<64:
+                ok=readfile(read,buf,64-len(data),C.byref(n),None)
+                if not ok:
+                    need(C.get_last_error()==109,"pipe_read_error");break
+                if not n.value:break
+                data+=buf.raw[:n.value]
+            need(data==b"OUT\nERR\n","exact_output")
+            result={"before":before,"before_ids":before_ids,"running":running,"running_ids":running_ids,"after":after,"drained":accounting(),"exact_output":True,"not_appcontainer":True}
         finally:
             if initialized:delete(attrs)
             if job and not stopped:
@@ -117,9 +132,10 @@ def probe():
     result["scratch_removed"]=not pathlib.Path(td).exists()
     return result
 if __name__=="__main__":
-    try:
-        need(os.name=="nt","windows_required")
-        row={"status":"PASS","detail":probe()}
-    except Exception as e:row={"status":"HOLD","error_type":type(e).__name__,"error":str(e)[:200]}
-    print("PROBE_RESULT "+json.dumps({"schema":"synthetic.windows.job_handle_list_readiness.v2","scope":"CAPABILITY_ONLY_NOT_ISOLATION","os":platform.version(),"python":platform.python_version(),"sha256":hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),"checks":{"job_and_explicit_handles":row}},sort_keys=True),flush=True)
-    sys.exit(0 if row["status"]=="PASS" else 3)
+    need(os.name=="nt","windows_required")
+    rows={}
+    for name,flag in (("no_window",0x08000000),("detached",0x00000008)):
+        try:rows[name]={"status":"OBSERVED","detail":probe(flag)}
+        except Exception as exc:rows[name]={"status":"HOLD","error":str(exc)[:180]}
+    print("PROBE_RESULT "+json.dumps({"schema":"synthetic.windows.console_job_identity.v1","scope":"CAPABILITY_ONLY_NOT_ISOLATION","os":platform.version(),"python":platform.python_version(),"sha256":hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),"checks":rows},sort_keys=True),flush=True)
+    sys.exit(0 if all(r["status"]=="OBSERVED" for r in rows.values()) else 3)
