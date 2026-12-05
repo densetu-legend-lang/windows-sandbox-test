@@ -1,80 +1,120 @@
-"""Synthetic Python path-control capability test, no application code or network."""
-import hashlib,json,os,pathlib,platform,shutil,subprocess,sys,tempfile,time
+"""Independent synthetic Windows Job and explicit standard-handle inheritance test.
+No project files, network, policy edits, or additional privileges."""
+import ctypes as C
+import ctypes.wintypes as W
+import hashlib,json,os,pathlib,platform,subprocess,sys,tempfile,time
+P=C.c_void_p
+D=C.c_uint32
+S=C.c_size_t
+B=W.BOOL
+Q=C.c_int64
 
-def need(ok, label):
-    if not ok:
-        raise RuntimeError(label)
+class SA(C.Structure):
+    _fields_=[("length",D),("descriptor",P),("inherit",B)]
+class Basic(C.Structure):
+    _fields_=[("per_process",Q),("per_job",Q),("flags",D),("minws",S),("maxws",S),("active",D),("affinity",S),("priority",D),("scheduling",D)]
+class Extended(C.Structure):
+    _fields_=[("basic",Basic),("io",C.c_uint64*6),("memory",S*4)]
+class Accounting(C.Structure):
+    _fields_=[("times",Q*4),("faults",D),("total",D),("active",D),("terminated",D)]
+class Startup(C.Structure):
+    _fields_=[("cb",D),("reserved",P),("desktop",P),("title",P),("x",D),("y",D),("xs",D),("ys",D),("xc",D),("yc",D),("fill",D),("flags",D),("show",C.c_uint16),("reserved2len",C.c_uint16),("reserved2",P),("stdin",P),("stdout",P),("stderr",P)]
+class StartupEx(C.Structure):
+    _fields_=[("startup",Startup),("attrs",P)]
+class PI(C.Structure):
+    _fields_=[("process",P),("thread",P),("pid",D),("tid",D)]
 
+def need(ok,label):
+    if not ok:raise RuntimeError(label)
 def probe():
-    exe=pathlib.Path(sys.executable).resolve(strict=True)
-    base=pathlib.Path(sys.base_prefix).resolve(strict=True)
-    ver=f"python{sys.version_info.major}{sys.version_info.minor}"
-    need(exe.parent==base and exe.name.lower()=="python.exe","runner_python_layout")
-    count=0
-    with tempfile.TemporaryDirectory(prefix="synthetic-pypath-") as td:
-        root=pathlib.Path(td)
-        runtime=root/"runtime"
-        fixture=root/"fixture"
-        foreign=root/"foreign"
-        working=root/"working"
-        for d in (runtime,fixture,foreign,working):d.mkdir()
-        def copy(p,q):
-            nonlocal count
-            need(p.is_file() and not p.is_symlink() and not getattr(p.lstat(),"st_file_attributes",0)&1024,"input_type")
-            q.parent.mkdir(parents=True,exist_ok=True)
-            shutil.copyfile(p,q)
-            need(hashlib.sha256(p.read_bytes()).digest()==hashlib.sha256(q.read_bytes()).digest(),"copy_identity")
-            count+=1
-        for n in ("python.exe",ver+".dll","python3.dll","vcruntime140.dll","vcruntime140_1.dll"):
-            p=base/n
-            if p.exists():copy(p,runtime/n)
-            else:need(n in ("python3.dll","vcruntime140_1.dll"),"root_runtime_missing")
-        for current,dirs,files in os.walk(base/"Lib",followlinks=False):
-            dirs[:]=sorted(d for d in dirs if d.casefold() not in {"site-packages","__pycache__","test","tests","idlelib","tkinter","ensurepip","venv"})
-            for n in sorted(files):
-                if n.endswith(".py"):
-                    p=pathlib.Path(current)/n
-                    copy(p,runtime/p.relative_to(base))
-        for p in sorted((base/"DLLs").iterdir()):
-            if p.suffix.lower() in {".dll",".pyd"} and p.name.lower() not in {"_tkinter.pyd","_remote_debugging.pyd","_wmi.pyd","winsound.pyd"}:
-                copy(p,runtime/"DLLs"/p.name)
-        need(0<count<5000,"bounded_file_count")
-        pth=runtime/(ver+"._pth")
-        pth.write_text("Lib\nDLLs\n..\\fixture\n",encoding="ascii")
-        (foreign/"not_allowed_fixture.py").write_text("raise RuntimeError('foreign imported')\n",encoding="ascii")
-        (working/"not_allowed_fixture.py").write_text("raise RuntimeError('cwd imported')\n",encoding="ascii")
-        (fixture/"sitecustomize.py").write_text("raise RuntimeError('site imported')\n",encoding="ascii")
-        (fixture/"synthetic_fixture.py").write_text("VALUE = 731\n",encoding="ascii")
-        script=fixture/"check.py"
-        script.write_text(
-            "import sys,json,pathlib,hashlib,zipfile,ctypes,importlib.util\n"
-            "import synthetic_fixture\n"
-            "assert synthetic_fixture.VALUE == 731\n"
-            "root=pathlib.Path(sys.executable).parent.parent.resolve()\n"
-            "expected=[root/'runtime'/'Lib',root/'runtime'/'DLLs',root/'fixture']\n"
-            "assert [pathlib.Path(x).resolve() for x in sys.path]==expected, 'path_mismatch'\n"
-            "assert sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode\n"
-            "assert 'site' not in sys.modules and 'sitecustomize' not in sys.modules\n"
-            "assert importlib.util.find_spec('not_allowed_fixture') is None\n"
-            "assert pathlib.Path(hashlib.__file__).resolve().is_relative_to(root/'runtime'/'Lib')\n"
-            "assert pathlib.Path(ctypes.__file__).resolve().is_relative_to(root/'runtime'/'Lib')\n"
-            "print(json.dumps({'exact_paths':True,'site_disabled':True,'foreign_and_cwd_import_denied':True,'local_stdlib':True,'fixed_fixture':True},sort_keys=True))\n",encoding="ascii")
-        env={"SystemRoot":os.environ["SystemRoot"],"WINDIR":os.environ["SystemRoot"],"PATH":str(pathlib.Path(os.environ["SystemRoot"])/"System32"),"TEMP":td,"TMP":td,"PYTHONPATH":str(foreign),"PYTHONHOME":str(foreign)}
-        p=subprocess.run([str(runtime/"python.exe"),"-I","-B","-S",str(script)],cwd=working,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=20)
-        need(p.returncode==0,"child_exit_"+str(p.returncode)+":"+p.stderr.decode("utf-8","replace")[:150])
-        result=json.loads(p.stdout)
-        need(all(result.values()) and len(result)==5,"child_checks")
-        result.update({"copied_files":count,"pth_sha256":hashlib.sha256(pth.read_bytes()).hexdigest(),"not_appcontainer":True})
-    result["scratch_removed"]=not root.exists()
-    need(result["scratch_removed"],"scratch_cleanup")
+    need(C.sizeof(P)==8 and [C.sizeof(t) for t in (SA,Basic,Extended,Accounting,Startup,StartupEx,PI)]==[24,64,144,48,104,112,24],"ABI")
+    k=C.WinDLL("kernel32",use_last_error=True)
+    def api(n,args,ret=B):
+        f=getattr(k,n);f.argtypes=args;f.restype=ret;return f
+    def check(ok,n):
+        if not ok:raise RuntimeError(n+"_WIN32_"+str(C.get_last_error()))
+        return ok
+    close=api("CloseHandle",[P]);wait=api("WaitForSingleObject",[P,D],D)
+    query=api("QueryInformationJobObject",[P,C.c_int,P,D,P])
+    terminate=api("TerminateJobObject",[P,D])
+    init=api("InitializeProcThreadAttributeList",[P,D,D,C.POINTER(S)])
+    update=api("UpdateProcThreadAttribute",[P,D,S,P,S,P,P])
+    delete=api("DeleteProcThreadAttributeList",[P],None)
+    handles=[];job=None;pi=PI();attrs=None;initialized=False;stopped=False
+    sa=SA(C.sizeof(SA),None,True)
+    def own(h,label):
+        need(h not in (None,0,P(-1).value),label)
+        handles.append(h);return h
+    def drop(h):
+        check(close(h),"close");handles.remove(h)
+    def accounting():
+        a=Accounting();check(query(job,1,C.byref(a),C.sizeof(a),None),"accounting")
+        return a.total,a.active
+    with tempfile.TemporaryDirectory(prefix="synthetic-job-handles-") as td:
+        try:
+            job=own(api("CreateJobObjectW",[P,C.c_wchar_p],P)(None,None),"job")
+            limits=Extended();limits.basic.flags=0x2000
+            check(api("SetInformationJobObject",[P,C.c_int,P,D])(job,9,C.byref(limits),C.sizeof(limits)),"limits")
+            seen=Extended();check(query(job,9,C.byref(seen),C.sizeof(seen),None),"readback")
+            need(seen.basic.flags==0x2000,"kill_on_close")
+            read=P();write=P();check(api("CreatePipe",[C.POINTER(P),C.POINTER(P),C.POINTER(SA),D])(C.byref(read),C.byref(write),C.byref(sa),4096),"pipe")
+            own(read.value,"read");own(write.value,"write")
+            check(api("SetHandleInformation",[P,D,D])(read,1,0),"read_not_inherited")
+            nul=own(api("CreateFileW",[C.c_wchar_p,D,D,P,D,D,P],P)("NUL",0x80000000,3,C.byref(sa),3,0,None),"nul")
+            # This independent, harmless event is deliberately excluded from the handle list.
+            sentinel=own(api("CreateEventW",[P,B,B,C.c_wchar_p],P)(C.byref(sa),True,False,None),"sentinel")
+            size=S();init(None,2,0,C.byref(size));need(0<size.value<65536,"attr_size")
+            attrs=C.create_string_buffer(size.value);check(init(attrs,2,0,C.byref(size)),"attr_init");initialized=True
+            jobs=(P*1)(job);allowed=(P*2)(nul,write.value)
+            check(update(attrs,0,0x0002000d,C.byref(jobs),C.sizeof(jobs),None,None),"job_list")
+            check(update(attrs,0,0x00020002,C.byref(allowed),C.sizeof(allowed),None,None),"handle_list")
+            si=StartupEx();si.startup.cb=C.sizeof(si);si.startup.flags=0x100
+            si.startup.stdin=nul;si.startup.stdout=write.value;si.startup.stderr=write.value;si.attrs=C.cast(attrs,P)
+            # Child produces only synthetic text; starts a bounded sleeping descendant.
+            child_code=("import ctypes as c,os,subprocess,sys;"
+                "k=c.WinDLL('kernel32',use_last_error=True);"
+                "k.SetEvent.argtypes=[c.c_void_p];"
+                "assert not k.SetEvent(c.c_void_p("+str(sentinel)+"));"
+                "assert os.read(0,1)==b'';"
+                "os.write(1,b'OUT\\n');os.write(2,b'ERR\\n');"
+                "subprocess.Popen([sys.executable,'-I','-B','-S','-c','import time;time.sleep(15)'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);")
+            cmd=C.create_unicode_buffer(subprocess.list2cmdline([sys.executable,"-I","-B","-S","-c",child_code]))
+            system=os.environ["SystemRoot"]
+            env=C.create_unicode_buffer("\0".join(k+"="+v for k,v in sorted({"SystemRoot":system,"WINDIR":system,"PATH":system+"\\System32","TEMP":td,"TMP":td}.items(),key=lambda x:x[0].upper()))+"\0\0")
+            check(api("CreateProcessW",[C.c_wchar_p,C.c_wchar_p,P,P,B,D,P,C.c_wchar_p,C.POINTER(StartupEx),C.POINTER(PI)])(sys.executable,cmd,None,None,True,0x00080000|0x400|4|0x08000000,env,td,C.byref(si),C.byref(pi)),"create")
+            own(pi.process,"process");own(pi.thread,"thread")
+            member=B();check(api("IsProcessInJob",[P,P,C.POINTER(B)])(pi.process,job,C.byref(member)),"membership")
+            need(member.value and accounting()==(1,1) and wait(pi.process,0)==258,"suspended_job_member")
+            drop(write.value);drop(nul)
+            need(api("ResumeThread",[P],D)(pi.thread)==1,"resume_once")
+            need(wait(pi.process,10000)==0,"child_exit")
+            code=D();check(api("GetExitCodeProcess",[P,C.POINTER(D)])(pi.process,C.byref(code)),"exitcode");need(code.value==0,"child_code_"+str(code.value))
+            total,active=accounting();need(total==2 and active==1,"descendant_job_membership")
+            need(wait(sentinel,0)==258,"excluded_event_not_signaled")
+            check(terminate(job,1),"stop_job")
+            deadline=time.monotonic()+5
+            while accounting()[1]:
+                need(time.monotonic()<deadline,"job_drain");time.sleep(.02)
+            stopped=True
+            # Pipe producer is stopped and parent writer is closed: bounded read.
+            buf=C.create_string_buffer(64);n=D()
+            check(api("ReadFile",[P,P,D,C.POINTER(D),P])(read,buf,len(buf),C.byref(n),None),"pipe_read")
+            data=buf.raw[:n.value];need(data==b"OUT\nERR\n","exact_output")
+            ok=api("ReadFile",[P,P,D,C.POINTER(D),P])(read,buf,len(buf),C.byref(n),None)
+            need((not ok and C.get_last_error()==109) or (ok and n.value==0),"pipe_eof")
+            result={"job_member_before_resume":True,"explicit_handle_list":True,"excluded_event_not_signaled":True,"stdin_eof":True,"exact_stdout_stderr":True,"descendant_accounting":True,"job_drained":True,"pipe_eof":True,"not_appcontainer":True}
+        finally:
+            if initialized:delete(attrs)
+            if job and not stopped:
+                terminate(job,1)
+                if pi.process:wait(pi.process,5000)
+            for h in reversed(handles):check(close(h),"final_close")
+    result["scratch_removed"]=not pathlib.Path(td).exists()
     return result
-
 if __name__=="__main__":
-    need(os.name=="nt","windows_required")
     try:
+        need(os.name=="nt","windows_required")
         row={"status":"PASS","detail":probe()}
-    except Exception as exc:
-        row={"status":"HOLD","error_type":type(exc).__name__,"error":str(exc)[:240]}
-    out={"schema":"synthetic.windows.python_path_control.v1","scope":"CAPABILITY_ONLY_NOT_ISOLATION","os":platform.version(),"python":platform.python_version(),"sha256":hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),"checks":{"python_explicit_pth":row}}
-    print("PROBE_RESULT "+json.dumps(out,sort_keys=True),flush=True)
+    except Exception as e:row={"status":"HOLD","error_type":type(e).__name__,"error":str(e)[:200]}
+    print("PROBE_RESULT "+json.dumps({"schema":"synthetic.windows.job_handle_list.v1","scope":"CAPABILITY_ONLY_NOT_ISOLATION","os":platform.version(),"python":platform.python_version(),"sha256":hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),"checks":{"job_and_explicit_handles":row}},sort_keys=True),flush=True)
     sys.exit(0 if row["status"]=="PASS" else 3)
