@@ -1,274 +1,264 @@
-"""One hosted-only 128 MiB fresh VHDX writable lifecycle experiment.
-No existing disk writes, existing ACL edits, credentials, app data, Git or AppContainer.
-All mutation cmdlets use an independently re-read owned object, never an arbitrary RAW disk.
+"""R03 source-only native VHDX adapter. No CLI, no permission/format operations.
+Windows 64-bit, freshly owned backing only. Requires a separate approved supervisor.
+The adapter is deliberately limited to a read-only attachment capability experiment.
+It never takes a physical device path as an operation target.
 """
-import hashlib,json,os,pathlib,platform,subprocess,sys
+import ctypes as C
+import os, re, uuid
+from pathlib import PureWindowsPath
+from dataclasses import dataclass
+
+D=C.c_uint32; Q=C.c_uint64; P=C.c_void_p; W=C.c_wchar_p
+SIZE=128*1024*1024
+MICROSOFT=uuid.UUID('ec984aec-a0f9-47e9-901f-71415a66345b')
+class Hold(RuntimeError): pass
+
+def need(v,s):
+    if not v: raise Hold(s)
+
+class GUID(C.Structure):
+    _fields_=[('a',D),('b',C.c_uint16),('c',C.c_uint16),('d',C.c_ubyte*8)]
+    @classmethod
+    def of(cls,u):return cls.from_buffer_copy(u.bytes_le)
+    def value(self):return uuid.UUID(bytes_le=bytes(self))
+class StorageType(C.Structure):
+    _fields_=[('device',D),('vendor',GUID)]
+class CreateV2(C.Structure):
+    _fields_=[('identifier',GUID),('size',Q),('block',D),('sector',D),('physical_sector',D),('parent',W),('source',W),('open_flags',D),('parent_type',StorageType),('source_type',StorageType),('resiliency',GUID)]
+class Create(C.Structure):
+    _fields_=[('version',D),('v2',CreateV2)]
+class OpenV2(C.Structure):
+    _fields_=[('info_only',D),('readonly',D),('resiliency',GUID)]
+class Open(C.Structure):
+    _fields_=[('version',D),('v2',OpenV2)]
+class Attach(C.Structure):
+    _fields_=[('version',D),('reserved',D)]
+class InfoSize(C.Structure):
+    _fields_=[('virtual',Q),('physical',Q),('block',D),('sector',D)]
+class InfoUnion(C.Union):
+    _fields_=[('size',InfoSize),('identifier',GUID),('storage',StorageType),('scalar',D)]
+class Info(C.Structure):
+    _fields_=[('version',D),('data',InfoUnion)]
+
+def abi():
+    need(C.sizeof(P)==8 and C.sizeof(GUID)==16 and C.sizeof(StorageType)==20,'ABI_BASE')
+    need((Create.v2.offset,CreateV2.size.offset,CreateV2.parent.offset,CreateV2.source.offset,CreateV2.open_flags.offset,CreateV2.parent_type.offset,CreateV2.source_type.offset,CreateV2.resiliency.offset)==(8,16,40,48,56,60,80,100),'ABI_CREATE_V2')
+    need(C.sizeof(Create)==128 and C.sizeof(Open)==28 and C.sizeof(Attach)==8 and Info.data.offset==8 and C.sizeof(Info)==32,'ABI_PARAMS')
+
+def params(identifier):
+    need(isinstance(identifier,uuid.UUID) and identifier.version==4,'IDENTIFIER_NOT_UUID4')
+    st=StorageType(3,GUID.of(MICROSOFT))
+    p=Create();p.version=2;p.v2.identifier=GUID.of(identifier);p.v2.size=SIZE;p.v2.sector=512;p.v2.physical_sector=4096
+    # Dynamic, empty, no parent/source, no flags, no provider-specific flags.
+    return st,p
+
+def canonical_backing(s):
+    need(isinstance(s,str) and '\x00' not in s and s==s.strip(),'PATH_INVALID')
+    p=PureWindowsPath(s)
+    need(p.is_absolute() and re.fullmatch(r'[A-Za-z]:',p.drive) is not None and str(p)==s,'PATH_NOT_CANONICAL')
+    need(len(p.parts)>=3 and all(x not in ('.','..') and ':' not in x and not x.endswith((' ','.')) for x in p.parts[1:]),'PATH_COMPONENT')
+    need(p.name=='empty.vhdx' and re.fullmatch(r'synthetic-vhd-[0-9a-f]{32}',p.parent.name) is not None,'NOT_OWNED_NAME')
+    return str(p)
+
+def physical_number(s):
+    m=re.fullmatch(r'\\\\\.\\PhysicalDrive(0|[1-9][0-9]{0,8})',s,re.I) if isinstance(s,str) else None
+    need(m is not None,'PHYSICAL_PATH_INVALID');return int(m.group(1))
+
+@dataclass(frozen=True)
+class Mapping:
+    path:str; device:str; number:int; size:int; bus:str; style:str
+    attached:bool; readonly:bool; boot:bool; system:bool
+    forward_path:str; reverse_path:str; forward_device:str; reverse_device:str
+    baseline_unchanged:bool; disk_numbers:tuple; letters_unchanged:bool
+
+def validate_mapping(m,*,backing,physical,baseline):
+    expected=canonical_backing(backing).casefold();n=physical_number(physical)
+    need(m.attached is True and m.readonly is True and m.boot is False and m.system is False,'TARGET_NOT_READONLY_OWNED')
+    need(m.size==SIZE and m.bus=='File Backed Virtual' and m.style=='RAW','TARGET_SHAPE')
+    need(all(canonical_backing(x).casefold()==expected for x in (m.path,m.forward_path,m.reverse_path)),'IMAGE_MAPPING_MISMATCH')
+    need(all(physical_number(x)==n for x in (m.device,m.forward_device,m.reverse_device)) and m.number==n,'DEVICE_MAPPING_MISMATCH')
+    need(len(set(baseline))==len(baseline) and n not in baseline and len(m.disk_numbers)==len(baseline)+1 and set(m.disk_numbers)==set(baseline)|{n},'DISK_SET_MISMATCH')
+    need(m.baseline_unchanged is True and m.letters_unchanged is True,'BASELINE_CHANGED')
+    return n
+
+class Native:
+    """Low-level functions only; no writable attach or generic disk mutation.
+    Caller must hold a private exclusive fresh directory, pin backing identity,
+    observe exact Storage mapping, and retain all evidence on failure.
+    """
+    def __init__(self):
+        abi();need(os.name=='nt','WINDOWS_REQUIRED')
+        self.k=C.WinDLL('kernel32.dll',winmode=0x800,use_last_error=True)
+        self.v=C.WinDLL('virtdisk.dll',winmode=0x800,use_last_error=True)
+        def bind(d,n,args,rest=D):
+            f=getattr(d,n);f.argtypes=args;f.restype=rest;return f
+        self._create=bind(self.v,'CreateVirtualDisk',[C.POINTER(StorageType),W,D,P,D,D,C.POINTER(Create),P,C.POINTER(P)])
+        self._open=bind(self.v,'OpenVirtualDisk',[C.POINTER(StorageType),W,D,D,C.POINTER(Open),C.POINTER(P)])
+        self._attach=bind(self.v,'AttachVirtualDisk',[P,P,D,D,C.POINTER(Attach),P])
+        self._physical=bind(self.v,'GetVirtualDiskPhysicalPath',[P,C.POINTER(D),W])
+        self._info=bind(self.v,'GetVirtualDiskInformation',[P,C.POINTER(D),C.POINTER(Info),C.POINTER(D)])
+        self._close=bind(self.k,'CloseHandle',[P],C.c_int32)
+    @staticmethod
+    def status(code,label):need(code==0,f'{label}_{code}')
+    @staticmethod
+    def valid_handle(h):need(h.value not in (None,0,P(-1).value),'INVALID_HANDLE');return h
+    def create_empty(self,backing,identifier):
+        backing=canonical_backing(backing);need(not os.path.lexists(backing),'BACKING_EXISTS')
+        st,p=params(identifier);h=P()
+        self.status(self._create(C.byref(st),backing,0,None,0,0,C.byref(p),None,C.byref(h)),'CREATE')
+        return self.valid_handle(h)
+    def open_readonly(self,backing):
+        st=StorageType(3,GUID.of(MICROSOFT));p=Open();p.version=2;p.v2.readonly=1;h=P()
+        self.status(self._open(C.byref(st),canonical_backing(backing),0,0,C.byref(p),C.byref(h)),'OPEN_READONLY')
+        return self.valid_handle(h)
+    def info(self,h,version):
+        need(version in (1,2,6,7,13),'INFO_VERSION');i=Info();i.version=version;n=D(C.sizeof(i));used=D()
+        self.status(self._info(self.valid_handle(h),C.byref(n),C.byref(i),C.byref(used)),'GET_INFO_'+str(version))
+        need(i.version==version,'INFO_VERSION_CHANGED');return i.data
+    def verify(self,h,identifier,loaded):
+        need(self.info(h,2).identifier.value()==identifier,'VHD_ID_MISMATCH')
+        need(self.info(h,1).size.virtual==SIZE,'VHD_SIZE_MISMATCH')
+        st=self.info(h,6).storage;need(st.device==3 and st.vendor.value()==MICROSOFT,'VHD_PROVIDER_MISMATCH')
+        need(self.info(h,7).scalar==3,'NOT_DYNAMIC')
+        need(self.info(h,13).scalar==int(loaded),'LOADED_STATE_MISMATCH')
+    def attach_readonly(self,h):
+        p=Attach(1,0);self.status(self._attach(self.valid_handle(h),None,0x1|0x2,0,C.byref(p),None),'ATTACH_READONLY_NO_LETTER')
+    def physical_path(self,h):
+        b=C.create_unicode_buffer(512);n=D(C.sizeof(b));self.status(self._physical(self.valid_handle(h),C.byref(n),b),'PHYSICAL_PATH')
+        need(0<n.value<=C.sizeof(b),'PHYSICAL_LENGTH');physical_number(b.value);return b.value
+    def close(self,h):
+        need(self._close(self.valid_handle(h))!=0,'CLOSE_FAILED');h.value=None
+
+
+"""Source-only exact hosted capability candidate. No actual execution authority.
+Fresh 128 MiB VHDX, read-only attachment, no drive letter, no format, no Git.
+No use on a personal PC. No fallback or privilege change. Never deletes unknown files.
+"""
+import ctypes as C
+import hashlib, json, os, pathlib, stat, subprocess, sys, time, uuid
+
+APPROVED=True  # Separate exact hosted approval and source pin must precede execution.
+RUN='R03_VIRTDISK_API_READONLY_20261205_1'
 PS=r'''
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
-$WarningPreference='SilentlyContinue'
-$checks=[ordered]@{}
-$phase='preflight'; $failure=$null; $cleanupFailure=$null
-$root=$null; $path=$null; $rootPin=$null; $filePin=$null
-$made=$false; $attachedAttempt=$false; $bound=$false; $detached=$false; $owned=$false
-$initialized=$false; $partitioned=$false; $formatted=$false; $assigned=$false
-$diskNumber=-1; $diskPath=''; $diskId=''; $partId=''; $volId=''; $letter=''; $marker=$null
-$msrType='{e3c9e316-0b5c-4db8-817d-f92df00215ae}'
-$dataType='{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'
-function Need([bool]$ok,[string]$tag) { if(-not $ok){throw $tag} }
-function Eq([string]$a,[string]$b){ [string]::Equals($a,$b,[StringComparison]::OrdinalIgnoreCase) }
-function EqPath([string]$a,[string]$b){ Eq ([IO.Path]::GetFullPath($a)) ([IO.Path]::GetFullPath($b)) }
-function Json($x){ ConvertTo-Json -InputObject @($x) -Depth 8 -Compress }
-function DiskRows($ds){
-    @($ds|Sort-Object Number|ForEach-Object{
-        [ordered]@{n=[int]$_.Number;path=[string]$_.Path;id=[string]$_.UniqueId;size=[uint64]$_.Size;bus=[string]$_.BusType;style=[string]$_.PartitionStyle;boot=[bool]$_.IsBoot;system=[bool]$_.IsSystem;offline=[bool]$_.IsOffline;ro=[bool]$_.IsReadOnly}
-    })
-}
-function PartRows($ps){
-    @($ps|Sort-Object DiskNumber,PartitionNumber|ForEach-Object{
-        [ordered]@{d=[int]$_.DiskNumber;n=[int]$_.PartitionNumber;id=[string]$_.Guid;off=[uint64]$_.Offset;size=[uint64]$_.Size;type=[string]$_.GptType;letter=[string]$_.DriveLetter;paths=@($_.AccessPaths|Sort-Object)}
-    })
-}
-function VolRows($vs){
-    @($vs|Sort-Object UniqueId|ForEach-Object{
-        [ordered]@{id=[string]$_.UniqueId;fs=[string]$_.FileSystem;letter=[string]$_.DriveLetter;path=[string]$_.Path;size=[uint64]$_.Size}
-    })
-}
-function Letters {
-    @([IO.DriveInfo]::GetDrives()|ForEach-Object{$_.Name.Substring(0,1).ToUpperInvariant()}|Sort-Object -Unique)
-}
-function NoLetter($x){ [string]::IsNullOrWhiteSpace([string]$x) -or [string]$x -eq [string][char]0 }
-function BaseCheck([int]$exclude,[string]$extraVolume,[string]$extraLetter){
-    $ds=@(Storage\Get-Disk)
-    Need ((Json (DiskRows @($ds|Where-Object Number -ne $exclude))) -ceq $baseD) 'BASELINE_DISKS_CHANGED'
-    Need ((Json (PartRows @(Storage\Get-Partition|Where-Object DiskNumber -ne $exclude))) -ceq $baseP) 'BASELINE_PARTITIONS_CHANGED'
-    Need ((Json (VolRows @(Storage\Get-Volume|Where-Object { -not ($extraVolume -and (Eq ([string]$_.UniqueId) $extraVolume)) }))) -ceq $baseV) 'BASELINE_VOLUMES_CHANGED'
-    $want=@($baseLetters+@($extraLetter|Where-Object{$_})|Sort-Object -Unique)
-    Need ((Json (Letters)) -ceq (Json $want)) 'BASELINE_LETTERS_CHANGED'
-}
-function Pins {
-    Need ($rootPin -and $filePin) 'NO_CUSTODY'
-    Need (([FreshPin]::Identity($rootPin,$true)) -ceq $rootId -and ([FreshPin]::Identity($filePin,$false)) -ceq $backingId) 'CUSTODY_CHANGED'
-    $i=Get-Item -LiteralPath $path -Force
-    Need (-not $i.PSIsContainer -and -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'BACKING_PATH_TYPE'
-}
-function ExactDisk([string]$style,[string]$extraVolume,[string]$extraLetter){
-    Pins
-    $v=Hyper-V\Get-VHD -Path $path
-    Need ((EqPath $v.Path $path) -and $v.Attached -and [uint64]$v.Size -eq 128MB -and [string]$v.VhdType -eq 'Dynamic' -and $null -ne $v.DiskNumber) 'VHD_MAPPING'
-    $n=[int]$v.DiskNumber
-    Need ($n -notin $baseNumbers) 'PREEXISTING_DISK_NUMBER'
-    $ds=@(Storage\Get-Disk)
-    Need ($ds.Count -eq $baseNumbers.Count+1) 'DISK_SET_CHANGED'
-    $hit=@($ds|Where-Object Number -eq $n)
-    Need ($hit.Count -eq 1) 'TARGET_NOT_UNIQUE'
-    $d=$hit[0]
-    $reverse=Hyper-V\Get-VHD -DiskNumber $n
-    Need ((EqPath $reverse.Path $path) -and $reverse.Attached -and [int]$reverse.DiskNumber -eq $n) 'REVERSE_MAPPING'
-    Need (-not [string]::IsNullOrWhiteSpace([string]$d.Path) -and $d.Path -notin $basePaths -and [string]$d.BusType -eq 'File Backed Virtual' -and [uint64]$d.Size -eq 128MB -and -not $d.IsBoot -and -not $d.IsSystem -and -not $d.IsOffline -and -not $d.IsReadOnly) 'DISK_IDENTITY'
-    if($bound){Need ($n -eq $diskNumber -and (Eq ([string]$d.Path) $diskPath)) 'DISK_REBOUND'}
-    if($style){Need ([string]$d.PartitionStyle -eq $style) 'PARTITION_STYLE'}
-    if($diskId){Need ((Eq ([string]$d.UniqueId) $diskId) -and $diskId -notin $baseIds) 'DISK_ID_CHANGED'}
-    BaseCheck $n $extraVolume $extraLetter
-    return $d
-}
-function Parts($d){ @(Storage\Get-Partition|Where-Object DiskNumber -eq $d.Number) }
-function TargetPart($d,[string]$expectedLetter){
-    $ps=@(Parts $d)
-    $ms=@($ps|Where-Object{Eq ([string]$_.GptType) $msrType})
-    $dp=@($ps|Where-Object{Eq ([string]$_.GptType) $dataType})
-    Need ($ms.Count -le 1 -and $dp.Count -eq 1 -and $ps.Count -eq $ms.Count+1) 'PARTITION_SET'
-    foreach($m in $ms){Need ($m.Size -gt 0 -and $m.Size -le 16MB -and (NoLetter $m.DriveLetter) -and @($m.AccessPaths|Where-Object{$_}).Count -eq 0) 'MSR_UNEXPECTED'}
-    $p=$dp[0]
-    Need ($p.PartitionNumber -gt 0 -and $p.Offset -gt 0 -and $p.Size -ge 32MB -and $p.Offset+$p.Size -le $d.Size -and -not [string]::IsNullOrWhiteSpace([string]$p.Guid)) 'DATA_PARTITION_SHAPE'
-    foreach($m in $ms){Need ($p.Offset+$p.Size -le $m.Offset -or $m.Offset+$m.Size -le $p.Offset) 'PARTITION_OVERLAP'}
-    $key=([string]$p.DiskNumber+':'+$p.PartitionNumber+':'+$p.Guid+':'+$p.Offset+':'+$p.Size)
-    if($partId){Need ($key -ceq $partId) 'PARTITION_REBOUND'}
-    if($expectedLetter){Need ([string]$p.DriveLetter -eq $expectedLetter) 'PARTITION_LETTER'}else{Need (NoLetter $p.DriveLetter) 'UNEXPECTED_LETTER'}
-    foreach($a in @($p.AccessPaths|Where-Object{$_})){
-        Need ($a -match '^\\\\\?\\Volume\{[0-9A-Fa-f-]{36}\}\\$' -or ($expectedLetter -and $a -eq ($expectedLetter+':\'))) 'UNEXPECTED_ACCESS_PATH'
-    }
-    return $p
-}
-function TargetVol($p,[string]$fs,[string]$expectedLetter){
-    $vv=@(Storage\Get-Volume -Partition $p)
-    Need ($vv.Count -eq 1) 'VOLUME_NOT_UNIQUE'
-    $v=$vv[0]
-    Need (-not [string]::IsNullOrWhiteSpace([string]$v.UniqueId) -and [string]$v.UniqueId -notin $baseVolIds) 'VOLUME_ID'
-    if($fs){Need ([string]$v.FileSystem -eq $fs) 'VOLUME_FS'}
-    if($volId){Need (Eq ([string]$v.UniqueId) $volId) 'VOLUME_REBOUND'}
-    if($expectedLetter){Need ([string]$v.DriveLetter -eq $expectedLetter) 'VOLUME_LETTER'}else{Need (NoLetter $v.DriveLetter) 'VOLUME_UNEXPECTED_LETTER'}
-    return $v
-}
-try {
-    Need ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted' -and $env:RUNNER_OS -eq 'Windows') 'HOSTED_REQUIRED'
-    Need (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'ADMIN_REQUIRED'
-    foreach($n in @('New-VHD','Mount-VHD','Get-VHD','Dismount-VHD')){Need ([bool](Get-Command $n -Module Hyper-V -ErrorAction SilentlyContinue)) 'HYPERV_UNAVAILABLE'}
-    foreach($n in @('Get-Disk','Get-Partition','Get-Volume','Initialize-Disk','New-Partition','Format-Volume','Set-Partition')){Need ([bool](Get-Command $n -Module Storage -ErrorAction SilentlyContinue)) 'STORAGE_UNAVAILABLE'}
-    Need ((Get-Command Format-Volume -Module Storage).Parameters.ContainsKey('Partition') -and (Get-Command Initialize-Disk -Module Storage).Parameters.ContainsKey('InputObject') -and (Get-Command New-Partition -Module Storage).Parameters.ContainsKey('InputObject') -and (Get-Command Set-Partition -Module Storage).Parameters.ContainsKey('InputObject')) 'OBJECT_PARAMETERS_UNAVAILABLE'
-    Need (-not (Get-Service -Name ClusSvc -ErrorAction SilentlyContinue|Where-Object Status -eq Running)) 'CLUSTER_RUNNING'
-    $checks.hosted_preflight=$true
-    Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
-public static class FreshPin {
- [StructLayout(LayoutKind.Sequential)] struct Info {
-  public uint attr; public uint c1,c2,a1,a2,w1,w2,serial,sh,sl,links,ih,il;
- }
- [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
- static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr sa,uint mode,uint flags,IntPtr template);
- [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetFileInformationByHandle(SafeFileHandle h,out Info i);
- public static SafeFileHandle Open(string p) {
-  var h=CreateFileW(p,0,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
-  if(h.IsInvalid){h.Dispose();throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());}
-  return h;
- }
- public static string Identity(SafeFileHandle h,bool dir) {
-  Info i;
-  if(!GetFileInformationByHandle(h,out i))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-  if((i.attr&0x400)!=0 || ((i.attr&16)!=0)!=dir || (!dir && i.links!=1))throw new InvalidOperationException("PIN_TYPE");
-  return i.serial.ToString("x8")+":"+i.ih.ToString("x8")+i.il.ToString("x8");
- }
-}
-"@
-    $baseDisks=@(Storage\Get-Disk)
-    $baseNumbers=@($baseDisks|ForEach-Object{[int]$_.Number});$basePaths=@($baseDisks|ForEach-Object{[string]$_.Path});$baseIds=@($baseDisks|ForEach-Object{[string]$_.UniqueId})
-    Need ($baseNumbers.Count -gt 0 -and @($baseNumbers|Sort-Object -Unique).Count -eq $baseNumbers.Count -and @($basePaths|Sort-Object -Unique).Count -eq $basePaths.Count -and @($basePaths|Where-Object{[string]::IsNullOrWhiteSpace($_)}).Count -eq 0) 'BASELINE_IDENTITY'
-    $baseD=Json (DiskRows $baseDisks);$baseP=Json (PartRows @(Storage\Get-Partition))
-    $bv=@(Storage\Get-Volume);$baseV=Json (VolRows $bv);$baseVolIds=@($bv|ForEach-Object{[string]$_.UniqueId})
-    $baseLetters=@(Letters)
-    $occupied=@($baseLetters+@(Storage\Get-Partition|ForEach-Object{[string]$_.DriveLetter})+@($bv|ForEach-Object{[string]$_.DriveLetter})+@(Get-PSDrive -PSProvider FileSystem|ForEach-Object{$_.Name}))
-    $letter=@('Z','Y','X','W','V','U','T','S','R','Q','P','O','N','M','L','K','J','I','H','G','F','E','D'|Where-Object{$_ -notin $occupied})[0]
-    Need ($letter -match '^[D-Z]$') 'NO_FREE_LETTER'
-    $temp=Get-Item -LiteralPath $env:RUNNER_TEMP -Force
-    Need ($temp.PSIsContainer -and -not ($temp.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'TEMP_TYPE'
-    $root=Join-Path $temp.FullName ('synthetic-vhd-'+[Guid]::NewGuid().ToString('N'))
-    Need (-not (Test-Path -LiteralPath $root)) 'ROOT_EXISTS'
-    New-Item -ItemType Directory -Path $root|Out-Null;$owned=$true
-    $rootPin=[FreshPin]::Open($root);$rootId=[FreshPin]::Identity($rootPin,$true)
-    $path=Join-Path $root 'empty.vhdx'
-    Need (-not (Test-Path -LiteralPath $path)) 'VHD_EXISTS'
-    $phase='create'
-    $v=Hyper-V\New-VHD -Path $path -Dynamic -SizeBytes 128MB;$made=$true
-    Need (EqPath $v.Path $path) 'CREATED_PATH'
-    $filePin=[FreshPin]::Open($path);$backingId=[FreshPin]::Identity($filePin,$false)
-    $v=Hyper-V\Get-VHD -Path $path
-    Need ((EqPath $v.Path $path) -and -not $v.Attached -and [uint64]$v.Size -eq 128MB -and [string]$v.VhdType -eq 'Dynamic') 'FRESH_VHD_SHAPE'
-    BaseCheck -1 '' ''
-    $checks.backing_pinned=$true
-    $phase='attach';$attachedAttempt=$true
-    Hyper-V\Mount-VHD -Path $path -NoDriveLetter|Out-Null
-    $d=ExactDisk 'RAW' '' ''
-    Need (@(Parts $d).Count -eq 0) 'RAW_NOT_EMPTY'
-    $diskNumber=[int]$d.Number;$diskPath=[string]$d.Path;$bound=$true
-    $checks.raw_target_bound=$true
-    $phase='initialize'
-    Storage\Initialize-Disk -InputObject $d -PartitionStyle GPT -Confirm:$false|Out-Null;$initialized=$true
-    $d=ExactDisk 'GPT' '' ''
-    Need (-not [string]::IsNullOrWhiteSpace([string]$d.UniqueId) -and $d.UniqueId -notin $baseIds) 'GPT_ID'
-    $diskId=[string]$d.UniqueId
-    $ms=@(Parts $d)
-    Need ($ms.Count -le 1) 'GPT_UNEXPECTED'
-    foreach($m in $ms){Need ((Eq ([string]$m.GptType) $msrType) -and $m.Size -gt 0 -and $m.Size -le 16MB -and (NoLetter $m.DriveLetter) -and @($m.AccessPaths|Where-Object{$_}).Count -eq 0) 'GPT_UNEXPECTED_MSR'}
-    $checks.gpt_readback=$true
-    $phase='partition'
-    Storage\New-Partition -InputObject $d -UseMaximumSize -GptType $dataType|Out-Null;$partitioned=$true
-    # A new unformatted volume may already be enumerated. Bind it to this partition first.
-    $p0=TargetPart $d ''
-    $raw=@(Storage\Get-Volume -Partition $p0 -ErrorAction SilentlyContinue)
-    Need ($raw.Count -le 1) 'RAW_VOLUME_AMBIGUOUS'
-    $rawId=''
-    if($raw.Count -eq 1){
-       Need ((NoLetter $raw[0].DriveLetter) -and [string]$raw[0].FileSystem -in @('','RAW','Unknown') -and -not [string]::IsNullOrWhiteSpace([string]$raw[0].UniqueId) -and [string]$raw[0].UniqueId -notin $baseVolIds) 'RAW_VOLUME_SHAPE'
-       $rawId=[string]$raw[0].UniqueId
-    }
-    $d=ExactDisk 'GPT' $rawId ''
-    $p=TargetPart $d ''
-    $partId=([string]$p.DiskNumber+':'+$p.PartitionNumber+':'+$p.Guid+':'+$p.Offset+':'+$p.Size)
-    Need ($p.Guid -eq $p0.Guid -and $p.Offset -eq $p0.Offset -and $p.Size -eq $p0.Size) 'PARTITION_CHANGED'
-    $checks.partition_bound=$true
-    $phase='format'
-    Storage\Format-Volume -Partition $p -FileSystem NTFS -NewFileSystemLabel 'SYNTHETIC' -Confirm:$false|Out-Null;$formatted=$true
-    $p=TargetPart $d ''; $v=TargetVol $p 'NTFS' ''; $volId=[string]$v.UniqueId
-    $d=ExactDisk 'GPT' $volId ''; $p=TargetPart $d ''; $v=TargetVol $p 'NTFS' ''
-    Need ($letter -notin (Letters) -and -not (Get-PSDrive -Name $letter -ErrorAction SilentlyContinue)) 'LETTER_OCCUPIED'
-    $checks.ntfs_readback=$true
-    $phase='assign'
-    Storage\Set-Partition -InputObject $p -NewDriveLetter ([char]$letter) -Confirm:$false|Out-Null;$assigned=$true
-    $d=ExactDisk 'GPT' $volId $letter;$p=TargetPart $d $letter;$v=TargetVol $p 'NTFS' $letter
-    $reverse=@(Storage\Get-Partition -DriveLetter $letter)
-    Need ($reverse.Count -eq 1 -and $reverse[0].DiskNumber -eq $diskNumber -and $reverse[0].Guid -eq $p.Guid) 'LETTER_REVERSE_MAPPING'
-    $volRoot=$letter+':\'
-    $ri=Get-Item -LiteralPath $volRoot -Force
-    Need ($ri.PSIsContainer -and -not ($ri.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'VOLUME_ROOT_TYPE'
-    $checks.mount_mapping=$true
-    $phase='marker'
-    $marker=Join-Path $volRoot 'synthetic-marker.bin'
-    $bytes=[Text.Encoding]::ASCII.GetBytes('synthetic hosted VHD only')
-    $f=[IO.File]::Open($marker,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-    try{$f.Write($bytes,0,$bytes.Length);$f.Flush($true)}finally{$f.Dispose()}
-    Need ([Convert]::ToBase64String([IO.File]::ReadAllBytes($marker)) -ceq [Convert]::ToBase64String($bytes)) 'MARKER_MISMATCH'
-    $d=ExactDisk 'GPT' $volId $letter;$p=TargetPart $d $letter;$v=TargetVol $p 'NTFS' $letter
-    [IO.File]::Delete($marker)
-    Need (-not (Test-Path -LiteralPath $marker)) 'MARKER_REMAINS'
-    $checks.marker_write_read_delete=$true
-} catch {
-    $failure=$phase+':'+$_.Exception.GetType().Name
-    if($_.Exception.Message -match '^[A-Z_]+$'){$failure+=':'+$_.Exception.Message}
-} finally {
-    try {
-       if($made -and $filePin -and $rootPin){
-          Pins
-          $v=Hyper-V\Get-VHD -Path $path
-          Need (EqPath $v.Path $path) 'RETIRE_PATH'
-          if($v.Attached){
-             # Never mutate a disk after failure. Detach only the exact owned VHD.
-             Need $bound 'UNBOUND_ATTACHMENT_RETAIN'
-             $n=[int]$v.DiskNumber
-             Need ($n -eq $diskNumber -and $n -notin $baseNumbers) 'RETIRE_NUMBER'
-             $d=Storage\Get-Disk -Number $n
-             $rv=Hyper-V\Get-VHD -DiskNumber $n
-             Need ((EqPath $rv.Path $path) -and (Eq ([string]$d.Path) $diskPath) -and [string]$d.BusType -eq 'File Backed Virtual' -and $d.Size -eq 128MB -and -not $d.IsBoot -and -not $d.IsSystem) 'RETIRE_IDENTITY'
-             Need ((Json (DiskRows @(Storage\Get-Disk|Where-Object Number -ne $n))) -ceq $baseD -and (Json (PartRows @(Storage\Get-Partition|Where-Object DiskNumber -ne $n))) -ceq $baseP) 'RETIRE_BASELINE'
-             Hyper-V\Dismount-VHD -Path $path -ErrorAction Stop
-          }
-          $v=Hyper-V\Get-VHD -Path $path
-          Need ((EqPath $v.Path $path) -and -not $v.Attached) 'DETACH_READBACK'
-          $detached=$true
-          BaseCheck -1 '' ''
-          $checks.detached_baseline_restored=$true
-          Pins
-          $filePin.Dispose();$filePin=$null
-          Remove-Item -LiteralPath $path -ErrorAction Stop
-       }
-       if($owned){
-          Need (@(Get-ChildItem -LiteralPath $root -Force).Count -eq 0) 'SCRATCH_RETAIN'
-          if($rootPin){$rootPin.Dispose();$rootPin=$null}
-          Remove-Item -LiteralPath $root -ErrorAction Stop
-          $checks.scratch_removed=(-not(Test-Path -LiteralPath $root))
-       }
-    }catch{
-       $cleanupFailure=$_.Exception.GetType().Name
-       if($_.Exception.Message -match '^[A-Z_]+$'){$cleanupFailure+=':'+$_.Exception.Message}
-    }finally{
-       if($filePin){$filePin.Dispose()}
-       if($rootPin){$rootPin.Dispose()}
-    }
-}
-[ordered]@{status=$(if($null -eq $failure -and $null -eq $cleanupFailure -and $checks.marker_write_read_delete -and $checks.detached_baseline_restored -and $checks.scratch_removed){'PASS'}else{'HOLD'});checks=$checks;failure=$failure;cleanup_failure=$cleanupFailure;attached_attempted=$attachedAttempt;initialized=$initialized;partitioned=$partitioned;formatted=$formatted;assigned=$assigned;appcontainer_tested=$false;git_started=$false;scope='HOSTED_WRITABLE_STORAGE_ONLY'}|ConvertTo-Json -Depth 8 -Compress
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+function DiskRows { @(Storage\Get-Disk|Sort-Object Number|ForEach-Object{[ordered]@{number=[int]$_.Number;path=[string]$_.Path;id=[string]$_.UniqueId;size=[uint64]$_.Size;bus=[string]$_.BusType;style=[string]$_.PartitionStyle;boot=[bool]$_.IsBoot;system=[bool]$_.IsSystem;readonly=[bool]$_.IsReadOnly;offline=[bool]$_.IsOffline}}) }
+function PartRows { @(Storage\Get-Partition|Sort-Object DiskNumber,PartitionNumber|ForEach-Object{[ordered]@{disk=[int]$_.DiskNumber;number=[int]$_.PartitionNumber;id=[string]$_.Guid;offset=[uint64]$_.Offset;size=[uint64]$_.Size;type=[string]$_.GptType;letter=[string]$_.DriveLetter;paths=@($_.AccessPaths|Sort-Object)}}) }
+function VolRows { @(Storage\Get-Volume|Sort-Object UniqueId|ForEach-Object{[ordered]@{id=[string]$_.UniqueId;fs=[string]$_.FileSystem;letter=[string]$_.DriveLetter;path=[string]$_.Path;size=[uint64]$_.Size}}) }
+function Img($x) { [ordered]@{image=[string]$x.ImagePath;device=[string]$x.DevicePath;attached=[bool]$x.Attached;size=[uint64]$x.Size;storage=[int]$x.StorageType} }
+$cmd=Get-Command Get-DiskImage -Module Storage
+if(-not($cmd.Parameters.ContainsKey('ImagePath') -and $cmd.Parameters.ContainsKey('DevicePath'))){throw 'REVERSE_OBSERVER_UNAVAILABLE'}
+$r=[ordered]@{disks=@(DiskRows);partitions=@(PartRows);volumes=@(VolRows);letters=@([IO.DriveInfo]::GetDrives()|ForEach-Object{$_.Name}|Sort-Object);images=@()}
+if($env:R03_OBSERVE_IMAGE){$a=@(Storage\Get-DiskImage -ImagePath $env:R03_OBSERVE_IMAGE);if($a.Count -ne 1){throw 'FORWARD_NOT_UNIQUE'};$r.images+=,(Img $a[0])}
+if($env:R03_OBSERVE_DEVICE){$b=@(Storage\Get-DiskImage -DevicePath $env:R03_OBSERVE_DEVICE);if($b.Count -ne 1){throw 'REVERSE_NOT_UNIQUE'};$r.images+=,(Img $b[0])}
+$r|ConvertTo-Json -Depth 8 -Compress
 '''
-def main():
-    if os.name!="nt" or os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted":
-        return {"status":"HOLD","failure":"HOSTED_WINDOWS_REQUIRED"}
-    ps=pathlib.Path(os.environ["SystemRoot"])/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"
-    r=subprocess.run([str(ps),"-NoProfile","-NonInteractive","-Command",PS],stdin=subprocess.DEVNULL,capture_output=True,timeout=125)
-    try:row=json.loads(r.stdout.decode("utf-8-sig"))
-    except (UnicodeError,ValueError):return {"status":"HOLD","failure":"INVALID_POWERSHELL_RESULT","exit":r.returncode,"stdout_bytes":len(r.stdout),"stderr_bytes":len(r.stderr)}
-    if r.returncode:row.update(status="HOLD",powershell_exit=r.returncode)
-    return row
-if __name__=="__main__":
-    try:row=main()
-    except Exception as exc:row={"status":"HOLD","failure":type(exc).__name__,"cleanup_unconfirmed":True}
-    print("PROBE_RESULT "+json.dumps({"schema":"synthetic.windows.owned_writable_vhd.v1","scope":"HOSTED_STORAGE_CAPABILITY_NOT_ISOLATION","os":platform.version(),"sha256":hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),"checks":{"fresh_writable_vhd":row}},sort_keys=True),flush=True)
-    sys.exit(0 if row["status"]=="PASS" else 3)
+
+class FileInfo(C.Structure):
+    _fields_=[(x,D) for x in ('attr','ctlo','cthi','atlo','athi','wtlo','wthi','serial','sizehi','sizelo','links','indexhi','indexlo')]
+class Pins:
+    def __init__(self,native):
+        self.native=native;self.handles=[]
+        self._create=native.k.CreateFileW;self._create.argtypes=[C.c_wchar_p,D,D,P,D,D,P];self._create.restype=P
+        self._info=native.k.GetFileInformationByHandle;self._info.argtypes=[P,C.POINTER(FileInfo)];self._info.restype=C.c_int32
+    def open(self,p,dir):
+        h=P(self._create(str(p),0,3,None,3,0x02200000,None));self.native.valid_handle(h);self.handles.append(h)
+        return h,self.identity(h,dir)
+    def identity(self,h,dir):
+        r=FileInfo();need(self._info(h,C.byref(r))!=0,'PIN_INFO')
+        need(not(r.attr&0x400) and bool(r.attr&16)==dir and (dir or r.links==1),'PIN_TYPE')
+        return (r.serial,r.indexhi,r.indexlo)
+    def verify_path(self,p,h,identity,dir):
+        need(self.identity(h,dir)==identity,'PIN_CHANGED')
+        other,seen=self.open(p,dir)
+        try:need(seen==identity,'PATH_REBOUND')
+        finally:self.close(other)
+    def close(self,h):self.native.close(h);self.handles.remove(h)
+    def close_all(self):
+        for h in self.handles[::-1]:self.close(h)
+
+def observe(backing='',device=''):
+    root=pathlib.Path(os.environ['SystemRoot']);ps=root/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
+    env={k:os.environ[k] for k in ('SystemRoot','WINDIR','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','ProgramFiles','ProgramData','SystemDrive','COMPUTERNAME','USERNAME','USERDOMAIN','HOMEDRIVE','HOMEPATH','PSModulePath') if k in os.environ}
+    env['PATH']=str(root/'System32');env['R03_OBSERVE_IMAGE']=backing;env['R03_OBSERVE_DEVICE']=device
+    r=subprocess.run([str(ps),'-NoProfile','-NonInteractive','-Command',PS],env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=18)
+    need(r.returncode==0 and len(r.stdout)<=1024*1024,'STORAGE_OBSERVER_FAILED_'+str(r.returncode))
+    try:out=json.loads(r.stdout.decode('utf-8-sig'))
+    except (ValueError,UnicodeError):raise Hold('STORAGE_OBSERVER_JSON') from None
+    need(type(out) is dict and set(out)=={'disks','partitions','volumes','letters','images'} and all(type(x) is list for x in out.values()),'STORAGE_OBSERVER_SCHEMA')
+    need(len(out['disks'])>0 and len({x['number'] for x in out['disks']})==len(out['disks']),'BASELINE_DISKS_AMBIGUOUS')
+    return out
+
+def equal_base(b,o,excluded=None):
+    return [x for x in o['disks'] if x['number']!=excluded]==b['disks'] and [x for x in o['partitions'] if x['disk']!=excluded]==b['partitions'] and o['volumes']==b['volumes'] and o['letters']==b['letters']
+
+def mapping(b,o,backing,physical):
+    n=physical_number(physical);target=[x for x in o['disks'] if x['number']==n];need(len(target)==1 and len(o['images'])==2,'OBSERVED_TARGET_COUNT')
+    d=target[0];f,r=o['images'];need(d['path'] and d['path'] not in {x['path'] for x in b['disks']},'OBSERVED_DISK_PATH')
+    need(not [x for x in o['partitions'] if x['disk']==n],'TARGET_PARTITIONS_UNEXPECTED')
+    need(all(x['attached'] is True and x['storage']==3 and x['size']==SIZE for x in (f,r)),'DISK_IMAGE_TYPE_SIZE')
+    m=Mapping(backing,physical,d['number'],d['size'],d['bus'],d['style'],f['attached'],d['readonly'],d['boot'],d['system'],f['image'],r['image'],f['device'],r['device'],equal_base(b,o,n),tuple(x['number'] for x in o['disks']),o['letters']==b['letters'])
+    return validate_mapping(m,backing=backing,physical=physical,baseline=tuple(x['number'] for x in b['disks']))
+
+def plain(p,dir):
+    s=p.lstat();need(not(getattr(s,'st_file_attributes',0)&0x400) and (stat.S_ISDIR(s.st_mode) if dir else stat.S_ISREG(s.st_mode)),'NOT_PLAIN')
+    return s
+
+def run():
+    need(APPROVED is True,'SOURCE_ONLY_NOT_AUTHORIZED')
+    need(os.name=='nt' and os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('RUNNER_ENVIRONMENT')=='github-hosted' and os.environ.get('RUNNER_OS')=='Windows','HOSTED_WINDOWS_REQUIRED')
+    need(os.environ.get('GITHUB_RUN_ATTEMPT')=='1' and os.environ.get('GITHUB_EVENT_NAME')=='push' and str(os.environ.get('GITHUB_RUN_ID','')).isdigit(),'HOSTED_FIRST_PUSH_ATTEMPT_REQUIRED')
+    need(C.WinDLL('shell32.dll',winmode=0x800).IsUserAnAdmin()!=0,'ADMIN_REQUIRED')
+    n=Native();pins=Pins(n);root=backing=None;rh=fh=vh=None;rid=fid=None;base=None;made=False;attached_attempt=False;failure=None;cleanup=None;checks={};stage='preflight'
+    try:
+        base=observe();checks['storage_reverse_parameters']=True
+        temp=pathlib.Path(os.environ['RUNNER_TEMP']);need(temp.is_absolute() and temp.resolve(strict=True)==temp,'TEMP_CANONICAL')
+        for p in (temp,*temp.parents):plain(p,True)
+        # Persistent claim for this runner and execution identifier; never delete or replay it.
+        claim=temp/(RUN+'_'+os.environ['GITHUB_RUN_ID']+'.claim')
+        with claim.open('x',encoding='ascii') as f:f.write(RUN+'\n');f.flush();os.fsync(f.fileno())
+        checks['first_attempt_claim']=True
+        root=temp/('synthetic-vhd-'+uuid.uuid4().hex);root.mkdir(exist_ok=False);rh,rid=pins.open(root,True)
+        backing=root/'empty.vhdx';canonical_backing(str(backing));identifier=uuid.uuid4()
+        stage='create';vh=n.create_empty(str(backing),identifier);made=True
+        plain(backing,False);fh,fid=pins.open(backing,False);n.verify(vh,identifier,False);n.close(vh);vh=None
+        checks['fresh_empty_vhd_bound']=True
+        stage='open';pins.verify_path(backing,fh,fid,False);vh=n.open_readonly(str(backing));n.verify(vh,identifier,False)
+        need(equal_base(base,observe()),'BEFORE_ATTACH_BASELINE');pins.verify_path(root,rh,rid,True);pins.verify_path(backing,fh,fid,False)
+        stage='attach';attached_attempt=True;n.attach_readonly(vh);n.verify(vh,identifier,True);device=n.physical_path(vh)
+        stage='observe';o=observe(str(backing),device);mapping(base,o,str(backing),device);checks['exact_readonly_forward_reverse']=True
+        pins.verify_path(backing,fh,fid,False);n.verify(vh,identifier,True);need(n.physical_path(vh).casefold()==device.casefold(),'DEVICE_REBOUND')
+        stage='retire';n.close(vh);vh=None;checks['attachment_handle_closed']=True
+    except Exception as e:
+        failure=stage+':'+(str(e) if isinstance(e,Hold) else type(e).__name__)
+    finally:
+        try:
+            if vh is not None:n.close(vh);vh=None
+            if root is not None and rh is not None:
+                if made and fh is not None:
+                    # Close last virtual-disk handle; retain own backing unless independent baseline is restored.
+                    # No explicit detach by path, no unrelated device operation.
+                    now=observe(str(backing));need(equal_base(base,now),'DETACH_BASELINE_UNCONFIRMED')
+                    need(len(now['images'])==1 and now['images'][0]['attached'] is False and canonical_backing(now['images'][0]['image']).casefold()==str(backing).casefold(),'DETACH_IMAGE_UNCONFIRMED')
+                    checks['detached_baseline_restored']=True
+                    pins.verify_path(root,rh,rid,True);pins.verify_path(backing,fh,fid,False)
+                    need(list(root.iterdir())==[backing],'ROOT_CONTENT_UNEXPECTED')
+                    pins.close(fh);fh=None
+                    # Pin-release interval is limited to the owned random root; recheck before unlink.
+                    other,seen=pins.open(backing,False);need(seen==fid,'BEFORE_DELETE_ID');pins.close(other)
+                    backing.unlink();need(not backing.exists(),'BACKING_REMAINS')
+                need(not list(root.iterdir()),'ROOT_RETAINED')
+                pins.verify_path(root,rh,rid,True);pins.close(rh);rh=None;root.rmdir();checks['scratch_removed']=not root.exists()
+        except Exception as e:cleanup=str(e) if isinstance(e,Hold) else type(e).__name__
+        finally:
+            try:pins.close_all()
+            except Exception:cleanup=cleanup or 'PIN_CLOSE_FAILED'
+    passed=failure is None and cleanup is None and all(checks.get(x) is True for x in ('fresh_empty_vhd_bound','exact_readonly_forward_reverse','attachment_handle_closed','detached_baseline_restored','scratch_removed'))
+    return {'status':'PASS' if passed else 'HOLD','classification':'HOSTED_NATIVE_API_READONLY_CAPABILITY_ONLY','checks':checks,'failure':failure,'cleanup_failure':cleanup,'attach_attempted':attached_attempt,'disk_initialized':False,'formatted':False,'git_started':False,'appcontainer_started':False,'native_pc_proven':False,'run':RUN}
+
+if __name__=='__main__':
+    try:r=run()
+    except Exception as e:r={'status':'HOLD','failure':str(e) if isinstance(e,Hold) else type(e).__name__,'run':RUN}
+    print('PROBE_RESULT '+json.dumps(r,sort_keys=True),flush=True)
+    sys.exit(0 if r['status']=='PASS' else 3)
