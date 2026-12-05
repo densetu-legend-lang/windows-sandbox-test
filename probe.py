@@ -6,9 +6,19 @@ def need(ok,label):
         raise RuntimeError(label)
 
 def run():
-    root=pathlib.Path(r"C:\Program Files\Git\mingw64\bin")
-    original=root/"git.exe"
-    need(original.is_file(),"native_git_missing")
+    # Public disposable runner only. Discover the installed layout, never
+    # apply this lookup to a production executable trust policy.
+    found=shutil.which("git.exe")
+    need(found is not None,"runner_git_not_on_path")
+    p=pathlib.Path(found).resolve(strict=True)
+    candidates=set()
+    for parent in p.parents:
+        q=parent/"mingw64"/"bin"/"git.exe"
+        if q.is_file() and not q.is_symlink():
+            candidates.add(q.resolve(strict=True))
+    need(len(candidates)==1,"runner_native_git_layout_ambiguous")
+    original=next(iter(candidates))
+    root=original.parent
     dlls=sorted(p for p in root.glob("*.dll") if (p.name.startswith("lib") and p.name not in {"libHarfBuzzSharp.dll","libSkiaSharp.dll"}) or p.name=="zlib1.dll")
     need(0<len(dlls)<80,"native_dll_inventory")
     checks={}
