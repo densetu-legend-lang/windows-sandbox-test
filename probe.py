@@ -77,7 +77,12 @@ def probe():
                 "assert not k.SetEvent(c.c_void_p("+str(sentinel)+"));"
                 "assert os.read(0,1)==b'';"
                 "os.write(1,b'OUT\\n');os.write(2,b'ERR\\n');"
-                "subprocess.Popen([sys.executable,'-I','-B','-S','-c','import time;time.sleep(15)'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);")
+                "p=subprocess.Popen([sys.executable,'-I','-B','-S','-c','import pathlib,time;pathlib.Path(\\\"grandchild.ready\\\").write_text(\\\"ready\\\");time.sleep(25)'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=open('grandchild.stderr','wb'));"
+                "import pathlib,time;"
+                "deadline=time.monotonic()+8;"
+                "exec('while not pathlib.Path(\\\"grandchild.ready\\\").exists() and p.poll() is None and time.monotonic()<deadline:\\n time.sleep(.03)');"
+                "pathlib.Path('grandchild.json').write_text(str(p.pid)+','+str(p.poll()));"
+                "assert pathlib.Path('grandchild.ready').exists() and p.poll() is None;")
             cmd=C.create_unicode_buffer(subprocess.list2cmdline([sys.executable,"-I","-B","-S","-c",child_code]))
             system=os.environ["SystemRoot"]
             env=C.create_unicode_buffer("\0".join(k+"="+v for k,v in sorted({"SystemRoot":system,"WINDIR":system,"PATH":system+"\\System32","TEMP":td,"TMP":td}.items(),key=lambda x:x[0].upper()))+"\0\0")
@@ -88,8 +93,8 @@ def probe():
             drop(write.value);drop(nul)
             need(api("ResumeThread",[P],D)(pi.thread)==1,"resume_once")
             need(wait(pi.process,10000)==0,"child_exit")
-            code=D();check(api("GetExitCodeProcess",[P,C.POINTER(D)])(pi.process,C.byref(code)),"exitcode");need(code.value==0,"child_code_"+str(code.value))
-            total,active=accounting();need(total==2 and active==1,"descendant_job_membership")
+            code=D();check(api("GetExitCodeProcess",[P,C.POINTER(D)])(pi.process,C.byref(code)),"exitcode");need(code.value==0,"child_code_"+str(code.value)+":"+str(pathlib.Path(td,"grandchild.json").read_text() if pathlib.Path(td,"grandchild.json").exists() else "no_pid")+":"+str(pathlib.Path(td,"grandchild.stderr").read_bytes()[:100] if pathlib.Path(td,"grandchild.stderr").exists() else "no_stderr"))
+            total,active=accounting();need(total==2 and active==1,"descendant_job_accounting_total_"+str(total)+"_active_"+str(active))
             need(wait(sentinel,0)==258,"excluded_event_not_signaled")
             check(terminate(job,1),"stop_job")
             deadline=time.monotonic()+5
@@ -102,7 +107,7 @@ def probe():
             data=buf.raw[:n.value];need(data==b"OUT\nERR\n","exact_output")
             ok=api("ReadFile",[P,P,D,C.POINTER(D),P])(read,buf,len(buf),C.byref(n),None)
             need((not ok and C.get_last_error()==109) or (ok and n.value==0),"pipe_eof")
-            result={"job_member_before_resume":True,"explicit_handle_list":True,"excluded_event_not_signaled":True,"stdin_eof":True,"exact_stdout_stderr":True,"descendant_accounting":True,"job_drained":True,"pipe_eof":True,"not_appcontainer":True}
+            result={"job_member_before_resume":True,"explicit_handle_list":True,"excluded_event_not_signaled":True,"stdin_eof":True,"exact_stdout_stderr":True,"descendant_accounting":True,"total_before_stop":total,"active_before_stop":active,"job_drained":True,"pipe_eof":True,"not_appcontainer":True}
         finally:
             if initialized:delete(attrs)
             if job and not stopped:
@@ -116,5 +121,5 @@ if __name__=="__main__":
         need(os.name=="nt","windows_required")
         row={"status":"PASS","detail":probe()}
     except Exception as e:row={"status":"HOLD","error_type":type(e).__name__,"error":str(e)[:200]}
-    print("PROBE_RESULT "+json.dumps({"schema":"synthetic.windows.job_handle_list.v1","scope":"CAPABILITY_ONLY_NOT_ISOLATION","os":platform.version(),"python":platform.python_version(),"sha256":hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),"checks":{"job_and_explicit_handles":row}},sort_keys=True),flush=True)
+    print("PROBE_RESULT "+json.dumps({"schema":"synthetic.windows.job_handle_list_readiness.v2","scope":"CAPABILITY_ONLY_NOT_ISOLATION","os":platform.version(),"python":platform.python_version(),"sha256":hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),"checks":{"job_and_explicit_handles":row}},sort_keys=True),flush=True)
     sys.exit(0 if row["status"]=="PASS" else 3)
