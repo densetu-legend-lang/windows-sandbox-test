@@ -33,12 +33,13 @@ _module.__file__ = 'recovery_gate.py'
 sys.modules['recovery_gate'] = _module
 exec(compile(_source, _module.__file__, "exec"), _module.__dict__)
 
-"""Distinct hosted pre-publication abort-retirement trial. NOT AUTHORIZED.
-Fresh 128 MiB blank owned VHD only. GPT initialization returns, exact writer dies,
-retained parent independently validates blank GPT and both IDs, then one exact
-handle detach. No data partition, format, letter, deletion, Git, AppContainer,
-WFP, Core, model, local PC or old-run recovery. Any uncertainty retains backing.
-Not recovery after all managers die, during provider operations or reboot.
+"""Distinct hosted fresh-observer retirement after loss of all storage managers.
+Fresh 128 MiB blank owned VHD only; GPT initialization returns, exact writer
+stops, manager hands off identities then dies. Independent witness holds ONLY
+process handles before loss; reopens and verifies custody after loss and uses
+existing blank-GPT retirement once. No active child, in-flight operation, reboot,
+old-run recovery, deletion, partition, format, letter, Git, AppContainer or WFP.
+Synthetic hosted only; NOT AUTHORIZED. Never use on personal PC or AIKA Core.
 """
 import ctypes as C
 import hashlib,json,os,pathlib,queue,subprocess,sys,threading,time,uuid
@@ -47,7 +48,7 @@ import volume_guard as G
 import recovery_gate as R
 from virtdisk_backend import P,D,Open,Attach,StorageType,GUID,MICROSOFT,Hold,need,canonical_backing,physical_number
 APPROVED=True
-RUN='R03_VHD_PREPUBLICATION_ABORT_RETIRE_20261206_1'
+RUN='R03_VHD_FRESH_OBSERVER_ABORT_RETIRE_20261206_1'
 class Native(J.WriteNative):
     def __init__(self):
         super().__init__();self._detach=self.v.DetachVirtualDisk
@@ -81,10 +82,10 @@ def read_record(p):
     b=p.read_bytes();need(len(b)==s.st_size,'JOURNAL_LENGTH');r=json.loads(b)
     need(type(r) is dict and raw(r)==b,'JOURNAL_CANONICAL');return r,sha(b)
 
-def read_claim(c):
+def read_claim(c,expected_parent=None):
     x,h=read_record(c/'CLAIM.json')
     need(set(x)=={'run','parent','source','backing','identifier','root_id','file_id','baseline','letter'} and x['run']==RUN and x['source']==file_sha(),'CLAIM_IDENTITY')
-    need(x['parent']==os.getppid() or x['parent']==os.getpid(),'CLAIM_PARENT')
+    need(x['parent'] in ((os.getppid(),os.getpid()) if expected_parent is None else (expected_parent,)),'CLAIM_PARENT')
     b=pathlib.Path(canonical_backing(x['backing']));need(b.parent.parent==c,'CLAIM_BACKING_SCOPE')
     u=uuid.UUID(x['identifier']);need(u.version==4 and str(u)==x['identifier'],'CLAIM_UUID')
     need(J.free_letter(x['baseline'])==x['letter'],'CLAIM_LETTER');return x,h,b,u
@@ -96,7 +97,7 @@ def spawn(role):
 def stop(proc):
     need(proc is not None and proc.poll() is None,'ROLE_NOT_LIVE_BEFORE_STOP');proc.kill();proc.wait(timeout=8);need(proc.returncode==1,'ROLE_STOP_UNCONFIRMED')
 
-def ready_pipe(proc,timeout):
+def ready_pipe(proc,timeout,role='writer'):
     q=queue.Queue(1)
     def reader():
         try:q.put(proc.stdout.readline(4096))
@@ -107,10 +108,12 @@ def ready_pipe(proc,timeout):
     need(b.endswith(b'\n') and len(b)<4096,'ROLE_READY_BOUNDED')
     try:o=json.loads(b)
     except (ValueError,UnicodeError):raise Hold('ROLE_FRAME_INVALID') from None
-    need(type(o) is dict and o.get('role')=='writer' and o.get('pid')==proc.pid and o.get('run')==RUN,'ROLE_FRAME_BINDING')
+    need(type(o) is dict and o.get('role')==role and o.get('pid')==proc.pid and o.get('run')==RUN,'ROLE_FRAME_BINDING')
     if o.get('kind')=='HOLD':
         code=o.get('code');need(type(code) is str and code.isascii() and len(code)<160,'ROLE_HOLD_SCHEMA');raise Hold('WRITER_HOLD_'+code)
-    need(set(o)=={'role','pid','run','kind','ready_sha'} and o['kind']=='READY' and proc.poll() is None,'ROLE_READY_IDENTITY')
+    fields={'role','pid','run','kind','ready_sha'}|({'handoff_id'} if role=='manager' else set())
+    need(set(o)==fields and o['kind']=='READY' and proc.poll() is None,'ROLE_READY_IDENTITY')
+    if role=='manager':need(valid_file_id(o['handoff_id']),'HANDOFF_FRAME_FILE_ID');return o
     return o['ready_sha']
 
 def verify_returned(claim,claim_sha,intent,intent_sha,returned,writer_pid):
@@ -219,8 +222,8 @@ def retire_blank_owned(n,pins,claim,intent,backing,rh,rid,fh,fid,proc,receipts,o
     need(read_record(cp_path)==(confirmation,cd) and read_record(path)==(r,digest),'DETACH_CONFIRMATION_CHANGED')
     return {'detached_baseline_sha256':confirmation['baseline_sha256'],'detach_intent_sha256':digest,'detach_confirmed_sha256':cd,'backing_retained':True}
 
-def run():
-    permit();c=control();need(not os.path.lexists(c),'EXISTING_CONTROL_NO_REPLAY');n=Native();pins=J.RetirePins(n);h=proc=None;checks={};failure=cleanup=None;facts=retirement=None;attempt={'detach_attempted':False};stage='baseline'
+def manager():
+    permit();c=control();need(not os.path.lexists(c),'EXISTING_CONTROL_NO_REPLAY');n=Native();pins=J.RetirePins(n);h=proc=None;checks={};failure=cleanup=None;stage='baseline'
     try:
         _,base=J.invoke('observe');need(not base['images'] and not base['target_volumes'] and bool(base['disks']),'BASELINE_SCHEMA');letter=J.free_letter(base)
         c.mkdir(exist_ok=False);ch,cid=pins.open(c,True);root=c/('synthetic-vhd-'+uuid.uuid4().hex);root.mkdir(exist_ok=False);rh,rid=pins.open(root,True)
@@ -238,8 +241,18 @@ def run():
             need(set(x.name for x in c.iterdir())=={'CLAIM.json','INIT_INTENT.json','INIT_RETURNED.json',root.name}|set(extra),'UNEXPECTED_NEXT_STAGE')
         receipts();checks['returned_without_confirmation_bound']=True
         stage='writer_loss';stop(proc);checks['writer_signaled']=True
-        stage='readback';receipts();facts,snapshot,ids=observe_unconfirmed(n,pins,claim,intent,backing,rh,rid,fh,fid);receipts();checks['independent_unconfirmed_state_observed']=True
-        stage='abort_retirement';retirement=retire_blank_owned(n,pins,claim,intent,backing,rh,rid,fh,fid,proc,receipts,snapshot,ids,attempt);checks['exact_detach_baseline_restored']=True
+        # Writer completed the one synchronous storage call and is now dead.
+        # Keep all existing pins until the outer witness kills this manager.
+        stage='handoff';receipts();k=process_api();wid=process_identity(k,P(int(proc._handle)));mid=process_identity(k,P(k.GetCurrentProcess()))
+        need(wid['pid']==proc.pid and mid['pid']==os.getpid() and proc.poll()==1,'MANAGER_ROLE_IDENTITIES')
+        payload={'run':RUN,'source':file_sha(),'manager':mid,'writer':wid,'writer_exit':1,
+                 'receipt_hashes':{'CLAIM.json':cs,'INIT_INTENT.json':isz,'INIT_RETURNED.json':rsha},
+                 'file_ids':{'control':list(cid),'root':list(rid),'backing':list(fid),'CLAIM.json':list(ci),'INIT_INTENT.json':list(ii),'INIT_RETURNED.json':list(ri)},
+                 'writer_stopped':True,'no_publication':True,'recovery_authorized':False}
+        path=c/'FRESH_HANDOFF.json';hs=write_once(path,payload);hp,hi=pins.open(path,False)
+        receipts({'FRESH_HANDOFF.json'});pins.verify_path(path,hp,hi,False);need(read_record(path)==(payload,hs),'MANAGER_HANDOFF_CHANGED')
+        print(json.dumps({'role':'manager','pid':os.getpid(),'run':RUN,'kind':'READY','ready_sha':hs,'handoff_id':list(hi)}),flush=True)
+        sys.stdin.buffer.read(1);raise Hold('MANAGER_PIPE_ENDED')
     except Exception as e:failure=stage+':'+(str(e) if isinstance(e,(Hold,G.Hold)) else type(e).__name__)
     finally:
         try:
@@ -252,12 +265,108 @@ def run():
         finally:
             try:pins.close_all()
             except Exception:cleanup=cleanup or 'PINS_CLOSE_HOLD'
-    ok=failure is None and cleanup is None and set(checks)=={'fresh_owned_backing_bound','returned_without_confirmation_bound','writer_signaled','independent_unconfirmed_state_observed','exact_detach_baseline_restored'} and all(checks.values())
-    return dict(status='PASS' if ok else 'HOLD',classification='HOSTED_PREPUBLICATION_ABORT_RETIRE_ONLY_NOT_GENERAL_RECOVERY',run=RUN,checks=checks,observation=facts,retirement=retirement,failure=failure,cleanup_failure=cleanup,backing_may_remain=True,recovery_authorized=False,automatic_replay=False,detach_attempted=attempt['detach_attempted'],delete_attempted=False,partition_format_assign_attempted=False,inflight_interruption_proven=False,reboot_recovery_proven=False,all_management_loss_proven=False,core_changed=False,native_pc_proven=False)
+    print(json.dumps({'role':'manager','pid':os.getpid(),'run':RUN,'kind':'HOLD','code':str(failure or cleanup or 'MANAGER_UNEXPECTED_END')[:120]}),flush=True)
+    return 3
+
+# Live retained process identity is not inferred from an old receipt or PID.
+import ctypes.wintypes as W
+def process_api():
+    k=C.WinDLL('kernel32.dll',winmode=0x800,use_last_error=True)
+    specs={'GetCurrentProcess':([],P),'GetProcessId':([P],D),'GetProcessTimes':([P]+[C.POINTER(W.FILETIME)]*4,C.c_int32),'OpenProcess':([D,C.c_int32,D],P),'WaitForSingleObject':([P,D],D),'GetExitCodeProcess':([P,C.POINTER(D)],C.c_int32),'CloseHandle':([P],C.c_int32)}
+    for name,(args,rest) in specs.items():f=getattr(k,name);f.argtypes=args;f.restype=rest
+    return k
+
+def process_identity(k,h):
+    pid=k.GetProcessId(h);t=[W.FILETIME() for _ in range(4)];need(pid>0 and k.GetProcessTimes(h,*[C.byref(x) for x in t]),'PROCESS_IDENTITY_QUERY')
+    created=(int(t[0].dwHighDateTime)<<32)|int(t[0].dwLowDateTime);need(created>0,'PROCESS_CREATION_TIME');return {'pid':int(pid),'creation_filetime':created}
+
+def valid_identity(o):return type(o) is dict and set(o)=={'pid','creation_filetime'} and all(type(v) is int and v>0 for v in o.values())
+def valid_file_id(o):return type(o) is list and len(o)==3 and all(type(v) is int and 0<=v<=0xffffffff for v in o)
+def valid_sha(o):return type(o) is str and len(o)==64 and all(ch in '0123456789abcdef' for ch in o)
+
+def validate_handoff(o,mid):
+    need(type(o) is dict and set(o)=={'run','source','manager','writer','writer_exit','receipt_hashes','file_ids','writer_stopped','no_publication','recovery_authorized'},'HANDOFF_SCHEMA')
+    need(o['run']==RUN and o['source']==file_sha() and valid_identity(o['manager']) and o['manager']==mid and valid_identity(o['writer']) and o['writer']['pid'] not in (mid['pid'],os.getpid()),'HANDOFF_ROLES')
+    need(type(o['writer_exit']) is int and o['writer_exit']==1 and o['writer_stopped'] is True and o['no_publication'] is True and o['recovery_authorized'] is False,'HANDOFF_AUTHORITY')
+    need(type(o['receipt_hashes']) is dict and set(o['receipt_hashes'])=={'CLAIM.json','INIT_INTENT.json','INIT_RETURNED.json'} and all(valid_sha(v) for v in o['receipt_hashes'].values()),'HANDOFF_HASHES')
+    need(type(o['file_ids']) is dict and set(o['file_ids'])=={'control','root','backing','CLAIM.json','INIT_INTENT.json','INIT_RETURNED.json'} and all(valid_file_id(v) for v in o['file_ids'].values()) and len({tuple(v) for v in o['file_ids'].values()})==6,'HANDOFF_FILE_IDS')
+    return True
+
+class DeadRoles:
+    # Only query/synchronize rights for the exact writer; manager's Popen
+    # handle remains open in the witness. No Job, storage, or file handle.
+    def __init__(self,k,manager,mid,writer):
+        self.k=k;self.manager=manager;self.mid=mid;self.writer=writer;self.pid=writer['pid'];self.h=P()
+        try:
+            self.h=P(k.OpenProcess(0x00101000,False,self.pid));need(self.h.value not in (None,0,P(-1).value),'WRITER_OPEN_QUERY');self.writer_stopped();need(manager.poll() is None,'MANAGER_NOT_LIVE')
+        except BaseException:self.close();raise
+    def writer_stopped(self):
+        need(process_identity(self.k,self.h)==self.writer and self.k.WaitForSingleObject(self.h,0)==0,'EXACT_WRITER_STOP')
+        code=D();need(self.k.GetExitCodeProcess(self.h,C.byref(code)) and code.value==1,'WRITER_EXIT_NOT_BOUND');return True
+    def poll(self):
+        self.writer_stopped();h=P(int(self.manager._handle));need(process_identity(self.k,h)==self.mid and self.manager.poll()==1 and self.k.WaitForSingleObject(h,0)==0,'EXACT_MANAGER_STOP');return 1
+    def close(self):
+        if self.h.value:need(self.k.CloseHandle(self.h),'WRITER_QUERY_CLOSE');self.h=P()
+
+def fresh_custody(pins,paths,ids):
+    need(set(paths)==set(ids),'REOPEN_SCOPE');held={}
+    for name,(path,dir) in paths.items():
+        h,i=pins.open(path,dir);need(list(i)==ids[name],'REOPEN_ID_'+name);held[name]=(path,h,i,dir)
+    return held
+
+def verify_held(pins,held):
+    for path,h,i,dir in held.values():pins.verify_path(path,h,i,dir)
+
+
+def run():
+    permit();c=control();need(not os.path.lexists(c),'EXISTING_CONTROL_NO_REPLAY');proc=roles=pins=None;checks={};failure=cleanup=None;facts=retirement=None;attempt={'detach_attempted':False};stage='manager_spawn'
+    try:
+        k=process_api();proc=spawn('manager');mid=process_identity(k,P(int(proc._handle)));need(mid['pid']==proc.pid,'MANAGER_PID')
+        stage='handoff';frame=ready_pipe(proc,85,'manager');payload,hs=read_record(c/'FRESH_HANDOFF.json');need(frame['ready_sha']==hs,'HANDOFF_SHA');validate_handoff(payload,mid);need(frame['handoff_id'] not in payload['file_ids'].values(),'HANDOFF_FILE_ALIAS')
+        # Before killing manager the witness has only the manager and writer
+        # process handles. Receipt reads are closed; it never opens a pin/VHD.
+        roles=DeadRoles(k,proc,mid,payload['writer']);checks['handoff_and_writer_stop_bound']=True
+        stage='manager_loss';stop(proc);roles.poll();checks['all_storage_managers_signaled']=True
+        stage='fresh_reopen';n=Native();pins=J.RetirePins(n);claim,cs,backing,_=read_claim(c,expected_parent=mid['pid']);root=backing.parent
+        intent,isz=read_record(c/'INIT_INTENT.json');returned,rsha=read_record(c/'INIT_RETURNED.json');need(payload['receipt_hashes']=={'CLAIM.json':cs,'INIT_INTENT.json':isz,'INIT_RETURNED.json':rsha},'PRELOSS_HASHES_CHANGED');verify_returned(claim,cs,intent,isz,returned,roles.pid)
+        need(claim['root_id']==payload['file_ids']['root'] and claim['file_id']==payload['file_ids']['backing'],'PRELOSS_CLAIM_FILE_IDS')
+        paths={'control':(c,True),'root':(root,True),'backing':(backing,False),**{name:(c/name,False) for name in payload['receipt_hashes']},'FRESH_HANDOFF.json':(c/'FRESH_HANDOFF.json',False)}
+        held=fresh_custody(pins,paths,{**payload['file_ids'],'FRESH_HANDOFF.json':frame['handoff_id']});_,rh,rid,_=held['root'];_,fh,fid,_=held['backing']
+        def receipts(extra=frozenset()):
+            roles.poll();verify_held(pins,held)
+            need(read_record(c/'FRESH_HANDOFF.json')==(payload,hs) and read_record(c/'CLAIM.json')==(claim,cs) and read_record(c/'INIT_INTENT.json')==(intent,isz) and read_record(c/'INIT_RETURNED.json')==(returned,rsha),'FRESH_RECEIPTS_CHANGED')
+            need(set(x.name for x in c.iterdir())=={'CLAIM.json','INIT_INTENT.json','INIT_RETURNED.json','FRESH_HANDOFF.json',root.name}|set(extra),'FRESH_UNEXPECTED_STAGE')
+        receipts();checks['fresh_file_custody_and_receipts_bound']=True
+        stage='readback';facts,snapshot,ids=observe_unconfirmed(n,pins,claim,intent,backing,rh,rid,fh,fid);receipts();checks['independent_unconfirmed_state_observed']=True
+        stage='abort_retirement';retirement=retire_blank_owned(n,pins,claim,intent,backing,rh,rid,fh,fid,roles,receipts,snapshot,ids,attempt);checks['exact_detach_baseline_restored']=True
+    except Exception as e:failure=stage+':'+(str(e) if isinstance(e,(Hold,G.Hold)) else type(e).__name__)
+    finally:
+        if pins is not None:
+            try:pins.close_all()
+            except Exception:cleanup='FRESH_PINS_CLOSE_HOLD'
+        if roles is not None:
+            try:roles.close()
+            except Exception:cleanup=cleanup or 'WRITER_QUERY_CLOSE_HOLD'
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    # Do not force unknown child/provider state on ambiguity.
+                    # Close the private command pipe; manager's own bounded
+                    # cleanup handles its exact writer. Retain disk, no detach.
+                    proc.stdin.close();proc.wait(timeout=12)
+                for f in (proc.stdin,proc.stdout):
+                    if f is not None and not f.closed:f.close()
+            except Exception:cleanup=cleanup or 'MANAGER_EXIT_UNCONFIRMED_RETAIN'
+    ok=failure is None and cleanup is None and set(checks)=={'handoff_and_writer_stop_bound','all_storage_managers_signaled','fresh_file_custody_and_receipts_bound','independent_unconfirmed_state_observed','exact_detach_baseline_restored'} and all(checks.values())
+    return dict(status='PASS' if ok else 'HOLD',classification='HOSTED_FRESH_OBSERVER_PREPUBLICATION_RETIRE_ONLY',run=RUN,checks=checks,observation=facts,retirement=retirement,failure=failure,cleanup_failure=cleanup,backing_may_remain=True,recovery_authorized=False,automatic_replay=False,detach_attempted=attempt['detach_attempted'],delete_attempted=False,partition_format_assign_attempted=False,all_storage_manager_handle_loss_observed=checks.get('all_storage_managers_signaled',False),active_child_loss_proven=False,inflight_interruption_proven=False,reboot_recovery_proven=False,core_changed=False,native_pc_proven=False)
 
 if __name__=='__main__':
     try:
         if sys.argv[1:]==['--writer']:sys.exit(writer())
+        if sys.argv[1:]==['--manager']:sys.exit(manager())
         need(not sys.argv[1:],'ARGUMENTS_FORBIDDEN');r=run();print('PROBE_RESULT '+json.dumps(r,sort_keys=True),flush=True);sys.exit(0 if r['status']=='PASS' else 3)
     except Exception as e:
-        print('PROBE_RESULT '+json.dumps({'status':'HOLD','failure':str(e) if isinstance(e,(Hold,G.Hold)) else type(e).__name__,'run':RUN},sort_keys=True),flush=True);sys.exit(3)
+        code=str(e) if isinstance(e,(Hold,G.Hold)) and str(e).isascii() and str(e).replace('_','').isalnum() else type(e).__name__
+        if sys.argv[1:] in (['--manager'],['--writer']):print(json.dumps({'role':sys.argv[1][2:],'pid':os.getpid(),'run':RUN,'kind':'HOLD','code':'entry_'+code[:100]}),flush=True)
+        else:print('PROBE_RESULT '+json.dumps({'status':'HOLD','failure':code,'run':RUN},sort_keys=True),flush=True)
+        sys.exit(3)
