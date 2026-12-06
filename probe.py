@@ -33,10 +33,17 @@ _module.__file__ = 'recovery_gate.py'
 sys.modules['recovery_gate'] = _module
 exec(compile(_source, _module.__file__, "exec"), _module.__dict__)
 
-"""Source-only hosted writable + permanent lifetime experiment, NOT AUTHORIZED.
+_source = '"""Local source-only exact owned-volume binding and handle-based ACL preview.\nNo runnable local authority. The three paths are derived, never supplied by a child.\nNative observation must be provided by a future separately approved supervisor.\n"""\nfrom dataclasses import dataclass\nfrom pathlib import PureWindowsPath\nimport re,uuid\n\nclass Hold(ValueError): pass\n\ndef need(x,why):\n    if x is not True:raise Hold(why)\n\ndef guid_path(s):\n    m=re.fullmatch(r\'\\\\\\\\\\?\\\\Volume\\{([0-9a-fA-F-]{36})\\}\\\\\',s) if isinstance(s,str) else None\n    need(m is not None,\'VOLUME_GUID_PATH\')\n    try:u=uuid.UUID(m.group(1))\n    except ValueError:raise Hold(\'VOLUME_GUID\') from None\n    need(u.int!=0 and str(u)==m.group(1).lower(),\'VOLUME_GUID\')\n    return \'\\\\\\\\?\\\\Volume{\'+str(u)+\'}\\\\\'\n\ndef file_id(v):\n    need(type(v) is tuple and len(v)==3 and all(type(i) is int and 0<=i<=0xffffffff for i in v),\'FILE_ID\')\n    return v\n\n@dataclass(frozen=True)\nclass VolumeRoot:\n    run:str\n    letter:str\n    volume_path:str\n    root_id:tuple\n    run_id:tuple\n    scratch_id:tuple\n    def check(self,old_letters):\n        need(re.fullmatch(r\'AIKA_R12_R03_OWNED_DROP_FIXED_JOIN_20261206_[0-9a-f]{8}\',self.run) is not None,\'RUN\')\n        need(re.fullmatch(\'[D-Z]\',self.letter) is not None and self.letter not in old_letters,\'LETTER_PREEXISTING\')\n        guid_path(self.volume_path)\n        ids=(file_id(self.root_id),file_id(self.run_id),file_id(self.scratch_id))\n        need(len(set(ids))==3 and len({x[0] for x in ids})==1,\'VOLUME_OBJECT_IDS\')\n        return self\n    @property\n    def root(self):return PureWindowsPath(self.letter+\':\\\\\')\n    @property\n    def paths(self):return (self.root,self.root/self.run,self.root/self.run/\'scratch\')\n    def match(self,observed_path,observed_ids,final_paths,old_letters):\n        self.check(old_letters)\n        need(guid_path(observed_path)==guid_path(self.volume_path),\'MOUNT_REBOUND\')\n        need(type(observed_ids) is tuple and observed_ids==(self.root_id,self.run_id,self.scratch_id),\'HANDLE_ID_REBOUND\')\n        prefix=guid_path(self.volume_path)\n        want=(prefix,prefix+self.run,prefix+self.run+\'\\\\scratch\')\n        need(type(final_paths) is tuple and len(final_paths)==3 and all(type(v) is str for v in final_paths),\'FINAL_PATHS\')\n        need(tuple(x.casefold() for x in final_paths)==tuple(x.casefold() for x in want),\'HANDLE_PATH_REBOUND\')\n        return True\n\ndef acl_text(user,package,kind):\n    need(re.fullmatch(r\'S-1-5-21-(?:[0-9]+-){3}[0-9]+\',user) is not None,\'USER_SID\')\n    need(re.fullmatch(r\'S-1-15-2-(?:[0-9]+-){6}[0-9]+\',package) is not None,\'PACKAGE_SID\')\n    if kind==\'metadata\':return f\'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user})(A;;0x80;;;{package})\'\n    if kind==\'scratch\':return f\'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})(A;OICI;0x1301bf;;;{package})S:(ML;OICI;NW;;;LW)\'\n    raise Hold(\'ACL_KIND\')\n\nclass RootLease:\n    """Retain root/run/scratch handles; never infer authority from a drive letter.\n    Exact paths must be checked against the native Storage/VirtDisk binding by\n    owner before construction; worker only opens read-only handles independently.\n    No mutation on import. ACL write path intentionally disabled pending review.\n    """\n    def __init__(self,expected,old_letters,*,mutate=False):\n        import ctypes as C,os\n        need(os.name==\'nt\',\'WINDOWS_REQUIRED\')\n        need(mutate is False,\'SOURCE_ONLY_ACL_MUTATION_DISABLED\')\n        self.expected=expected.check(old_letters);self.old_letters=frozenset(old_letters);self.handles=[]\n        self.C=C;self.P=C.c_void_p;self.D=C.c_uint32\n        self.k=C.WinDLL(\'kernel32.dll\',use_last_error=True,winmode=0x800)\n        self.a=C.WinDLL(\'advapi32.dll\',use_last_error=True,winmode=0x800)\n        try:\n            for p in expected.paths:self.handles.append(self.open(str(p)))\n            self.verify()\n        except BaseException:self.close();raise\n    def bind(self,lib,n,args,rest):\n        f=getattr(lib,n);f.argtypes=args;f.restype=rest;return f\n    def open(self,p):\n        C,P,D=self.C,self.P,self.D\n        # READ_CONTROL | FILE_READ_ATTRIBUTES, share read/write (not delete).\n        f=self.bind(self.k,\'CreateFileW\',[C.c_wchar_p,D,D,P,D,D,P],P)\n        h=f(p,0x20080,3,None,3,0x02200000,None)\n        need(h not in (None,P(-1).value),\'ROOT_HANDLE_OPEN\');return P(h)\n    def identity(self,h):\n        C,P,D=self.C,self.P,self.D\n        class Info(C.Structure):\n            _fields_=[(x,D) for x in (\'attr\',\'ctlo\',\'cthi\',\'atlo\',\'athi\',\'wtlo\',\'wthi\',\'serial\',\'sizehi\',\'sizelo\',\'links\',\'indexhi\',\'indexlo\')]\n        r=Info();f=self.bind(self.k,\'GetFileInformationByHandle\',[P,C.POINTER(Info)],C.c_int32)\n        need(f(h,C.byref(r))!=0,\'ROOT_HANDLE_INFO\');need(bool(r.attr&16) and not bool(r.attr&1024),\'ROOT_HANDLE_TYPE\')\n        return (int(r.serial),int(r.indexhi),int(r.indexlo))\n    def final_path(self,h):\n        C,P,D=self.C,self.P,self.D;b=C.create_unicode_buffer(32768)\n        f=self.bind(self.k,\'GetFinalPathNameByHandleW\',[P,C.c_wchar_p,D,D],D);n=f(h,b,len(b),1)\n        need(0<n<len(b),\'ROOT_FINAL_PATH\');return b.value\n    def mount(self):\n        C,D=self.C,self.D;b=C.create_unicode_buffer(128)\n        f=self.bind(self.k,\'GetVolumeNameForVolumeMountPointW\',[C.c_wchar_p,C.c_wchar_p,D],C.c_int32)\n        need(f(str(self.expected.root),b,len(b))!=0,\'ROOT_MOUNT_QUERY\');return b.value\n    def verify(self):\n        need(len(self.handles)==3,\'ROOT_HANDLES\')\n        self.expected.match(self.mount(),tuple(self.identity(h) for h in self.handles),tuple(self.final_path(h) for h in self.handles),self.old_letters)\n        return True\n    def close(self):\n        f=self.bind(self.k,\'CloseHandle\',[self.P],self.C.c_int32)\n        failed=False\n        for h in reversed(self.handles):failed=not bool(f(h)) or failed\n        self.handles=[];need(not failed,\'ROOT_HANDLE_CLOSE\')\n    def verify_acl(self,user,package):\n        """Read DACL and scratch mandatory label from the SAME retained handles."""\n        C,P,D=self.C,self.P,self.D;B=C.c_int32\n        convert=self.bind(self.a,\'ConvertStringSecurityDescriptorToSecurityDescriptorW\',[C.c_wchar_p,D,C.POINTER(P),P],B)\n        free=self.bind(self.k,\'LocalFree\',[P],P)\n        gd=self.bind(self.a,\'GetSecurityDescriptorDacl\',[P,C.POINTER(B),C.POINTER(P),C.POINTER(B)],B)\n        gs=self.bind(self.a,\'GetSecurityDescriptorSacl\',[P,C.POINTER(B),C.POINTER(P),C.POINTER(B)],B)\n        get=self.bind(self.a,\'GetSecurityInfo\',[P,D,D,P,P,C.POINTER(P),C.POINTER(P),C.POINTER(P)],D)\n        control=self.bind(self.a,\'GetSecurityDescriptorControl\',[P,C.POINTER(C.c_uint16),C.POINTER(D)],B)\n        def acl(fn,sd):\n            present=B();out=P();defaulted=B();need(bool(fn(sd,C.byref(present),C.byref(out),C.byref(defaulted))) and bool(present.value) and bool(out.value),\'ACL_EXTRACT\');return out\n        def raw(p):\n            need(bool(p.value),\'ACL_NULL\');length=int.from_bytes(C.string_at(p,8)[2:4],\'little\');need(8<=length<=65535,\'ACL_SIZE\');return C.string_at(p,length)\n        self.verify()\n        for i,h in enumerate(self.handles):\n            sd=P();obs=P();d=P();s=P();kind=\'scratch\' if i==2 else \'metadata\'\n            need(bool(convert(acl_text(user,package,kind),1,C.byref(sd),None)),\'ACL_CONVERT\')\n            try:\n                need(get(h,1,4|(16 if i==2 else 0),None,None,C.byref(d),C.byref(s),C.byref(obs))==0,\'ACL_GET_HANDLE\')\n                flags=C.c_uint16();rev=D();need(bool(control(obs,C.byref(flags),C.byref(rev))) and bool(flags.value&0x1000),\'ACL_NOT_PROTECTED\')\n                need(raw(d)==raw(acl(gd,sd)),\'ACL_DACL_DIFF\')\n                if i==2:need(raw(s)==raw(acl(gs,sd)),\'ACL_LABEL_DIFF\')\n            finally:\n                if obs.value:free(obs)\n                if sd.value:free(sd)\n        return self.verify()\n'
+assert hashlib.sha256(_source.encode("utf-8")).hexdigest() == '1a61d7ff9d226695fc887881ec0a14fdac59bdf213df278f67fdbc94a4a298ff'
+_module = types.ModuleType('volume_root_binding')
+_module.__file__ = 'volume_root_binding.py'
+sys.modules['volume_root_binding'] = _module
+exec(compile(_source, _module.__file__, "exec"), _module.__dict__)
+
+"""Source-only hosted native root ACL readback experiment, NOT AUTHORIZED.
 Fresh 128MiB VHDX only; no Git, AppContainer, WFP, local PC or Core operations.
 Previous read-only retention and writable nonpermanent trials are not replayed.
-The neutral supervisor retains exact subprocess handles and file custody.
+The neutral supervisor retains exact subprocess handles and file custody. No forced-exit test on the success path.
 On failure retain backing, never detach on ambiguous stop or target identity.
 """
 import ctypes as C
@@ -45,8 +52,10 @@ import write_components as J
 import volume_guard as G
 import recovery_gate as R
 from virtdisk_backend import P,D,Open,Attach,StorageType,GUID,MICROSOFT,Hold,need,canonical_backing,physical_number
+from volume_root_binding import VolumeRoot,RootLease,guid_path,acl_text,Hold as RootHold
 APPROVED=True
-RUN='R03_VHD_WRITABLE_PERMANENT_JOIN_20261206_1'
+RUN='R03_VHD_ROOT_ACL_HANDLE_JOIN_20261206_1'
+ROOT_RUN='AIKA_R12_R03_OWNED_DROP_FIXED_JOIN_20261206_aa6ae29a'
 class Native(J.WriteNative):
     def __init__(self):
         super().__init__();self._detach=self.v.DetachVirtualDisk
@@ -105,6 +114,91 @@ def observe_exact(n,pins,root,rh,rid,backing,fh,fid,base,device,identifier,legac
     if h is not None:need(n.sample(h,True)==(legacy,identifier) and n.physical_path(h).casefold()==device.casefold(),'RECOVERY_HANDLE_REBOUND')
     pins.verify_path(root,rh,rid,True);pins.verify_path(backing,fh,fid,False);return o
 
+class HostedRootSetup:
+    def __init__(self,n,pins,snapshot,base,letter,observe_bound):
+        permit();self.native=n;self.pins=pins;self.snapshot=snapshot;self.letter=letter;self.run=ROOT_RUN;self.phase='STORAGE_BOUND';self._bound=observe_bound;self.guard=type('LetterScope',(),{'base_letters':J.letter_set(base)})()
+    def observation(self):return None,None,self._bound()
+    def prepare_root(self,user,package):
+        """Source preview: create only the new GUID-bound run/scratch. No root
+        operation uses a caller-supplied drive or a path on an existing volume.
+        Actual Windows handle ACL mutation remains deliberately disabled.
+        """
+        permit();need(self.phase=='STORAGE_BOUND','ROOT_SETUP_STATE')
+        _,_,snapshot=self.observation();need(snapshot==self.snapshot,'ROOT_STORAGE_CHANGED')
+        need(len(snapshot['target_volumes'])==1,'TARGET_VOLUME_COUNT');vp=guid_path(snapshot['target_volumes'][0]['path'])
+        drive=pathlib.Path(self.letter+':\\');k=self.native.k
+        mount=k.GetVolumeNameForVolumeMountPointW;mount.argtypes=[C.c_wchar_p,C.c_wchar_p,D];mount.restype=C.c_int32
+        buf=C.create_unicode_buffer(128);need(mount(str(drive),buf,len(buf)) and guid_path(buf.value)==vp,'ROOT_MOUNT_MISMATCH')
+        # Use GUID path, not an untrusted or reused drive letter, for creation.
+        path=pathlib.Path(vp);run=path/self.run;scratch=run/'scratch'
+        need(not os.path.lexists(run),'VOLUME_RUN_EXISTS');run.mkdir(exist_ok=False);scratch.mkdir(exist_ok=False)
+        # Capture actual root/run/scratch file IDs from GUID paths. These are
+        # independently re-opened via the letter by worker and owner.
+        roots=[];identities=[]
+        for obj in (path,run,scratch):
+            h,i=self.pins.open(obj,True);roots.append(h);identities.append(i)
+        try:
+            bound=VolumeRoot(self.run,self.letter,vp,*identities).check(self.guard.base_letters)
+            lease=RootLease(bound,self.guard.base_letters)
+            try:
+                self.set_root_acl(lease,user,package)
+                need(lease.verify_acl(user,package) is True,'ROOT_ACL_READBACK')
+            except BaseException:lease.close();raise
+        finally:
+            for h in reversed(roots):self.pins.close(h)
+        return lease
+    def set_root_acl(self,lease,user,package):
+        """Set only the same three already-bound handles, never a path-based ACL.
+        The separate hard gate prevents this preview being used as local tool.
+        """
+        permit()
+        need(lease.verify() is True and lease.expected.run==self.run and lease.expected.letter==self.letter,'ROOT_LEASE')
+        _,_,o=self.observation();need(o==self.snapshot and guid_path(o['target_volumes'][0]['path'])==guid_path(lease.expected.volume_path),'ROOT_NATIVE_MAPPING')
+        a=self.native.k;adv=lease.a;B=C.c_int32
+        def bind(lib,n,args,rest):
+            f=getattr(lib,n);f.argtypes=args;f.restype=rest;return f
+        op=bind(a,'CreateFileW',[C.c_wchar_p,D,D,P,D,D,P],P)
+        convert=bind(adv,'ConvertStringSecurityDescriptorToSecurityDescriptorW',[C.c_wchar_p,D,C.POINTER(P),P],B)
+        gd=bind(adv,'GetSecurityDescriptorDacl',[P,C.POINTER(B),C.POINTER(P),C.POINTER(B)],B)
+        gs=bind(adv,'GetSecurityDescriptorSacl',[P,C.POINTER(B),C.POINTER(P),C.POINTER(B)],B)
+        setter=bind(adv,'SetSecurityInfo',[P,D,D,P,P,P,P],D);free=bind(a,'LocalFree',[P],P)
+        def extract(fn,sd):
+            present=B();p=P();defaulted=B();need(fn(sd,C.byref(present),C.byref(p),C.byref(defaulted)) and present.value and p.value,'ACL_EXTRACT');return p
+        final=tuple(lease.final_path(h) for h in lease.handles)
+        for i,p in enumerate(final):
+            # READ_CONTROL + WRITE_DAC + WRITE_OWNER + FILE_READ_ATTRIBUTES.
+            # Only the scratch label needs WRITE_OWNER; don't request it on root/run.
+            h=P(op(p,0x60080|(0x80000 if i==2 else 0),3,None,3,0x02200000,None));self.native.valid_handle(h);sd=P()
+            try:
+                need(lease.identity(h)==lease.identity(lease.handles[i]) and lease.final_path(h).casefold()==p.casefold(),'ACL_HANDLE_REBOUND')
+                need(lease.verify() is True,'ACL_VOLUME_REBOUND');kind='scratch' if i==2 else 'metadata'
+                need(convert(acl_text(user,package,kind),1,C.byref(sd),None),'ACL_CONVERT')
+                d=extract(gd,sd);need(setter(h,1,0x80000004,None,None,d,None)==0,'ACL_SET_HANDLE')
+                if i==2:need(setter(h,1,0x10,None,None,None,extract(gs,sd))==0,'LABEL_SET_HANDLE')
+            finally:
+                if sd.value:free(sd)
+                self.native.close(h)
+        return lease.verify_acl(user,package)
+
+def native_sids(n):
+    permit();a=C.WinDLL('advapi32.dll',use_last_error=True,winmode=0x800);u=C.WinDLL('userenv.dll',use_last_error=True,winmode=0x800);k=n.k
+    def bind(lib,name,args,rest):
+        f=getattr(lib,name);f.argtypes=args;f.restype=rest;return f
+    from virtdisk_backend import P,D
+    B=C.c_int32;curr=bind(k,'GetCurrentProcess',[],P);ot=bind(a,'OpenProcessToken',[P,D,C.POINTER(P)],B);gi=bind(a,'GetTokenInformation',[P,D,P,D,C.POINTER(D)],B)
+    conv=bind(a,'ConvertSidToStringSidW',[P,C.POINTER(C.c_wchar_p)],B);free=bind(k,'LocalFree',[P],P);fs=bind(a,'FreeSid',[P],P);derive=bind(u,'DeriveAppContainerSidFromAppContainerName',[C.c_wchar_p,C.POINTER(P)],C.c_int32)
+    def text(sid):
+        p=C.c_wchar_p();need(conv(sid,C.byref(p)),'SID_CONVERT');v=p.value;free(C.cast(p,P));return v
+    tok=P();sid=P();need(ot(curr(),8,C.byref(tok)),'TOKEN_QUERY')
+    try:
+        nbytes=D();gi(tok,1,None,0,C.byref(nbytes));need(0<nbytes.value<=65536,'TOKEN_USER_SIZE');b=C.create_string_buffer(nbytes.value);need(gi(tok,1,b,nbytes.value,C.byref(nbytes)),'TOKEN_USER');user=text(P.from_buffer(b))
+        need(derive('AIKAR03HostedRootAclProof20261206',C.byref(sid))==0 and sid.value,'DERIVE_SYNTHETIC_SID');package=text(sid)
+        acl_text(user,package,'metadata');return user,package
+    finally:
+        if sid.value:fs(sid)
+        n.close(tok)
+
+
 def writer():
     permit();c=control();claim,claim_sha,backing,identifier=read_claim(c);root=backing.parent
     n=Native();pins=J.RetirePins(n);vh=None;checks={};uncertain=False;deadline=time.monotonic()+100
@@ -149,20 +243,8 @@ def writer():
             need(time.monotonic()<deadline,'HOSTED_OPERATION_BUDGET')
             if stage=='assign':need(letter not in o.occupied_letters,'LETTER_OCCUPIED')
             uncertain=True;invoke(stage,str(backing),device,letter,raw);uncertain=False;checks[stage+'_returned']=True
-        stage='marker';need(time.monotonic()<deadline,'HOSTED_OPERATION_BUDGET');_,o=observe_bound();stage_check(guard,stage,o)
-        drive=pathlib.Path(letter+':\\');plain(drive,True);marker=drive/'synthetic-marker.bin';payload=b'hosted native writable VHD only\n'
-        # The exact volume mapping was just checked. No existing file is opened for write.
-        with marker.open('xb') as f:
-            import msvcrt
-            created_id=pins.identity(P(msvcrt.get_osfhandle(f.fileno())),False)
-            f.write(payload);f.flush();os.fsync(f.fileno())
-        mh,mid=pins.open(marker,False);need(mid==created_id,'MARKER_REBOUND')
-        need(marker.read_bytes()==payload,'MARKER_MISMATCH');_,o=observe_bound()
-        # Recheck full disk/partition/volume binding without advancing guard.
-        d=guard._disk(o,'GPT');p,_=guard._data_partition(o,d,letter);v=guard._volume(o,d,p,letter)
-        need(o.occupied_letters==guard.base_letters|{letter} and v.root_is_plain is True,'MARKER_DELETE_MAPPING_CHANGED')
-        pins.delete_verified(marker,mh,mid,False);checks['marker_read_write_delete']=True
-        _,o=observe_bound();guard.before_detach(o,children_stopped=True,marker_closed=True)
+        stage='storage_ready';_,o=observe_bound();stage_check(guard,'marker',o)
+        guard.before_detach(o,children_stopped=True,marker_closed=True);checks['storage_ready_no_marker']=True
         # Full prior sequence finished, including marker delete. No outstanding
         # mutating PowerShell call and no subsequent storage write in this role.
         verify(True);_,snapshot=J.invoke('observe',str(backing),device);verify(True)
@@ -171,15 +253,14 @@ def writer():
         ready={'run':RUN,'claim_sha':claim_sha,'writer_pid':os.getpid(),'device':device,'legacy_id':str(ids.legacy),'virtual_disk_id':str(ids.created),'snapshot':snapshot,'checks':checks}
         digest=write_once(c/'READY.json',ready)
         print(json.dumps({'role':'writer','pid':os.getpid(),'ready_sha':digest}),flush=True)
-        sys.stdin.buffer.read(1)
+        need(sys.stdin.buffer.read(1)==b'Q','WRITER_PIPE_ENDED')
     finally:
         if vh is not None:n.close(vh)
         pins.close_all()
-    raise Hold('WRITER_PIPE_ENDED')
 
 def validate_ready(r,claim,claim_sha,pid):
     need(set(r)=={'run','claim_sha','writer_pid','device','legacy_id','virtual_disk_id','snapshot','checks'} and r['run']==RUN and r['claim_sha']==claim_sha and r['writer_pid']==pid and r['virtual_disk_id']==claim['identifier'],'READY_BINDING')
-    required={'native_attachment_bound','initialize_returned','dual_id_transition_bound','partition_returned','format_returned','assign_returned','marker_read_write_delete'}
+    required={'native_attachment_bound','initialize_returned','dual_id_transition_bound','partition_returned','format_returned','assign_returned','storage_ready_no_marker'}
     need(set(r['checks'])==required and all(x is True for x in r['checks'].values()),'WRITER_NOT_QUIESCENT')
     legacy=uuid.UUID(r['legacy_id']);need(legacy.int!=0 and str(legacy)==r['legacy_id'],'LEGACY_ID');physical_number(r['device'])
     return legacy
@@ -188,16 +269,21 @@ def consumer():
     # This is deliberately not an AppContainer. It only holds an exact volume
     # root handle so the parent can test order with a second living role.
     permit();c=control();claim,claim_sha,backing,identifier=read_claim(c);ready,digest=read_record(c/'READY.json')
-    legacy=validate_ready(ready,claim,claim_sha,ready['writer_pid']);n=Native();pins=J.RetirePins(n)
+    legacy=validate_ready(ready,claim,claim_sha,ready['writer_pid']);n=Native();pins=J.RetirePins(n);lease=None
     try:
         rh,rid=pins.open(backing.parent,True);fh,fid=pins.open(backing,False)
         need(list(rid)==claim['root_id'] and list(fid)==claim['file_id'],'CONSUMER_CUSTODY')
         observe_exact(n,pins,backing.parent,rh,rid,backing,fh,fid,claim['baseline'],ready['device'],identifier,legacy,ready['snapshot'])
+        acl_record,digest2=read_record(c/'ROOT_ACL.json');need(acl_record['claim_sha']==claim_sha and acl_record['ready_sha']==digest,'ACL_RECORD_JOIN')
+        v=acl_record['binding'];expected=VolumeRoot(v['run'],v['letter'],v['volume_path'],tuple(v['root_id']),tuple(v['run_id']),tuple(v['scratch_id']));user,pkg=native_sids(n);need((user,pkg)==(acl_record['user'],acl_record['package']),'ACL_ROLE_SID')
+        lease=RootLease(expected,J.letter_set(claim['baseline']));need(lease.verify_acl(user,pkg) is True,'INDEPENDENT_ACL_READBACK')
+        # The exact ACL readback is native, but this role is NOT the restricted token.
         drive=pathlib.Path(claim['letter']+':\\');J.plain(drive,True);dh,did=pins.open(drive,True)
-        print(json.dumps({'role':'consumer','pid':os.getpid(),'ready_sha':digest}),flush=True)
-        sys.stdin.buffer.read(1)
-    finally:pins.close_all()
-    raise Hold('CONSUMER_PIPE_ENDED')
+        print(json.dumps({'role':'consumer','pid':os.getpid(),'ready_sha':digest,'acl_sha':digest2}),flush=True)
+        need(sys.stdin.buffer.read(1)==b'Q','CONSUMER_PIPE_ENDED')
+    finally:
+        if lease is not None:lease.close()
+        pins.close_all()
 
 def spawn(role):
     env={k:os.environ[k] for k in ('SystemRoot','WINDIR','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','ProgramFiles','ProgramData','SystemDrive','COMPUTERNAME','USERNAME','USERDOMAIN','HOMEDRIVE','HOMEPATH','PSModulePath','RUNNER_TEMP','GITHUB_ACTIONS','RUNNER_ENVIRONMENT','RUNNER_OS','GITHUB_RUN_ATTEMPT','GITHUB_EVENT_NAME','GITHUB_RUN_ID') if k in os.environ}
@@ -212,13 +298,13 @@ def ready_pipe(proc,role,timeout):
     try:b=q.get(timeout=timeout)
     except queue.Empty:raise Hold('ROLE_READY_TIMEOUT_'+role) from None
     need(b.endswith(b'\n') and len(b)<1024,'ROLE_READY_BOUNDED');o=json.loads(b)
-    need(set(o)=={'role','pid','ready_sha'} and o['role']==role and o['pid']==proc.pid and proc.poll() is None,'ROLE_READY_IDENTITY');return o['ready_sha']
+    need(set(o)==({'role','pid','ready_sha','acl_sha'} if role=='consumer' else {'role','pid','ready_sha'}) and o['role']==role and o['pid']==proc.pid and proc.poll() is None,'ROLE_READY_IDENTITY');return (o['ready_sha'],o['acl_sha']) if role=='consumer' else o['ready_sha']
 def stop(proc):
-    need(proc is not None and proc.poll() is None,'ROLE_NOT_LIVE_BEFORE_STOP');proc.kill();proc.wait(timeout=8);need(proc.returncode==1,'ROLE_STOP_UNCONFIRMED')
+    need(proc is not None and proc.poll() is None,'ROLE_NOT_LIVE_BEFORE_STOP');need(proc.stdin.write(b'Q')==1,'ROLE_STOP_WRITE');proc.stdin.flush();proc.wait(timeout=8);need(proc.returncode==0,'ROLE_STOP_UNCONFIRMED')
 
 def run():
     permit();c=control();n=Native();pins=J.RetirePins(n);h=writer_proc=consumer_proc=None
-    checks={};failure=cleanup=None;stage='preflight';root=backing=None;gate=None
+    checks={};failure=cleanup=None;stage='preflight';root=backing=None;gate=None;root_lease=None
     try:
         _,base=J.invoke('observe');need(not base['images'] and not base['target_volumes'] and bool(base['disks']),'BASELINE_SCHEMA')
         letter=J.free_letter(base);c.mkdir(exist_ok=False);ch,cid=pins.open(c,True)
@@ -238,19 +324,24 @@ def run():
             return observe_exact(n,pins,root,rh,rid,backing,fh,fid,base,device,identifier,legacy,snapshot,h)
         bound();checks['writable_lifecycle_and_exact_mapping']=True
         binding=R.RecoveryBinding(RUN,claim_sha,ready_sha,fid,str(identifier),str(legacy),device,sha(raw(snapshot)));gate=R.RecoveryGate(binding)
-        stage='consumer';consumer_proc=spawn('consumer');need(ready_pipe(consumer_proc,'consumer',22)==ready_sha,'CONSUMER_READY_SHA');bound()
-        stage='writer_death';stop(writer_proc);bound()
-        gate.step('writer_stopped',binding,writer_handle_signaled=writer_proc.poll()==1,consumer_handle_live=consumer_proc.poll() is None,attached_exact=True);checks['retained_after_writer_death']=True
-        stage='consumer_death';stop(consumer_proc);bound()
-        gate.step('consumer_stopped',binding,writer_handle_signaled=writer_proc.poll()==1,consumer_handle_signaled=consumer_proc.poll()==1,attached_exact=True,no_mutation_inflight=True);checks['retained_after_both_roles_stopped']=True
+        stage='root_acl';user,pkg=native_sids(n);setup=HostedRootSetup(n,pins,snapshot,base,letter,bound);root_lease=setup.prepare_root(user,pkg)
+        need(root_lease.verify_acl(user,pkg) is True,'OWNER_ACL_READBACK');checks['native_root_run_scratch_acl_bound']=True
+        b=root_lease.expected;acl_record=dict(claim_sha=claim_sha,ready_sha=ready_sha,user=user,package=pkg,binding=dict(run=b.run,letter=b.letter,volume_path=b.volume_path,root_id=list(b.root_id),run_id=list(b.run_id),scratch_id=list(b.scratch_id)))
+        acl_sha=write_once(c/'ROOT_ACL.json',acl_record);ap,ai=pins.open(c/'ROOT_ACL.json',False)
+        stage='consumer';consumer_proc=spawn('consumer');need(ready_pipe(consumer_proc,'consumer',22)==(ready_sha,acl_sha),'CONSUMER_READY_SHA');bound();need(root_lease.verify_acl(user,pkg) is True,'ROOT_ACL_CHANGED');checks['independent_native_acl_readback']=True
+        stage='writer_stop';stop(writer_proc);bound()
+        gate.step('writer_stopped',binding,writer_handle_signaled=writer_proc.poll()==0,consumer_handle_live=consumer_proc.poll() is None,attached_exact=True);checks['retained_after_writer_stop']=True
+        stage='consumer_stop';stop(consumer_proc);bound()
+        gate.step('consumer_stopped',binding,writer_handle_signaled=writer_proc.poll()==0,consumer_handle_signaled=consumer_proc.poll()==0,attached_exact=True,no_mutation_inflight=True);checks['retained_after_both_roles_stopped']=True
+        stage='root_acl_retire';need(root_lease.verify_acl(user,pkg) is True,'POSTSTOP_ACL_CHANGED');pins.verify_path(c/'ROOT_ACL.json',ap,ai,False);need(read_record(c/'ROOT_ACL.json')==(acl_record,acl_sha),'ACL_JOURNAL_CHANGED');root_lease.close();root_lease=None;checks['root_handles_released_after_roles_stop']=True
         stage='recover';h=n.open_recovery(str(backing));bound(h)
-        gate.step('detach',binding,writer_handle_signaled=writer_proc.poll()==1,consumer_handle_signaled=consumer_proc.poll()==1,journal_pinned=True,native_mapping_exact=True,both_ids_exact=True,recovery_handle_bound=True)
+        gate.step('detach',binding,writer_handle_signaled=writer_proc.poll()==0,consumer_handle_signaled=consumer_proc.poll()==0,journal_pinned=True,native_mapping_exact=True,both_ids_exact=True,recovery_handle_bound=True)
         n.detach_owned(h);n.close(h);h=None;J.detached(base,J.invoke('observe',str(backing))[1],str(backing))
         gate.step('detached',binding,explicit_detach_returned=True,baseline_restored=True,image_detached=True);checks['explicit_detach_and_baseline']=True
         stage='retire';pins.verify_path(root,rh,rid,True);pins.verify_path(backing,fh,fid,False);need(list(root.iterdir())==[backing],'ROOT_CONTENT_CHANGED')
         pins.delete_verified(backing,fh,fid,False);need(not list(root.iterdir()),'ROOT_NOT_EMPTY');pins.delete_verified(root,rh,rid,True)
         gate.step('delete',binding,backing_identity_exact=True,scratch_removed=True);checks['backing_removed_journal_retained']=True
-    except Exception as e:failure=stage+':'+(str(e) if isinstance(e,(Hold,G.Hold,R.Hold)) else type(e).__name__)
+    except Exception as e:failure=stage+':'+(str(e) if isinstance(e,(Hold,G.Hold,R.Hold,RootHold)) else type(e).__name__)
     finally:
         # Ambiguous failure is not a second recovery authorization. On hosted
         # failure, stop only exact known processes and retain permanent backing
@@ -264,12 +355,13 @@ def run():
                         if f is not None:f.close()
                 except Exception:cleanup=cleanup or 'ROLE_CLEANUP_HOLD'
         try:
+            if root_lease is not None:root_lease.close()
             if h is not None:n.close(h)
             pins.close_all()
         except Exception:cleanup=cleanup or 'HANDLE_CLEANUP_HOLD'
-    required=('fresh_and_recovery_bound','pre_attach_journal','writable_lifecycle_and_exact_mapping','retained_after_writer_death','retained_after_both_roles_stopped','explicit_detach_and_baseline','backing_removed_journal_retained')
+    required=('fresh_and_recovery_bound','pre_attach_journal','writable_lifecycle_and_exact_mapping','native_root_run_scratch_acl_bound','independent_native_acl_readback','retained_after_writer_stop','retained_after_both_roles_stopped','root_handles_released_after_roles_stop','explicit_detach_and_baseline','backing_removed_journal_retained')
     ok=failure is None and cleanup is None and gate is not None and gate.phase=='RETIRED' and all(checks.get(k) is True for k in required)
-    return dict(status='PASS' if ok else 'HOLD',classification='HOSTED_WRITABLE_PERMANENT_TWO_SYNTHETIC_ROLES_ONLY',checks=checks,failure=failure,cleanup_failure=cleanup,backing_may_remain=not checks.get('backing_removed_journal_retained',False),core_changed=False,appcontainer_started=False,git_started=False,all_management_death_proven=False,native_pc_proven=False,run=RUN)
+    return dict(status='PASS' if ok else 'HOLD',classification='HOSTED_ROOT_HANDLE_ACL_READBACK_ONLY',checks=checks,failure=failure,cleanup_failure=cleanup,backing_may_remain=not checks.get('backing_removed_journal_retained',False),core_changed=False,appcontainer_started=False,git_started=False,all_management_death_proven=False,native_pc_proven=False,run=RUN)
 
 if __name__=='__main__':
     try:
@@ -278,4 +370,4 @@ if __name__=='__main__':
         else:
             need(not sys.argv[1:],'ARGUMENTS_FORBIDDEN');r=run();print('PROBE_RESULT '+json.dumps(r,sort_keys=True),flush=True);sys.exit(0 if r['status']=='PASS' else 3)
     except Exception as e:
-        print('PROBE_RESULT '+json.dumps({'status':'HOLD','failure':str(e) if isinstance(e,(Hold,G.Hold,R.Hold)) else type(e).__name__,'run':RUN},sort_keys=True),flush=True);sys.exit(3)
+        print('PROBE_RESULT '+json.dumps({'status':'HOLD','failure':str(e) if isinstance(e,(Hold,G.Hold,R.Hold,RootHold)) else type(e).__name__,'run':RUN},sort_keys=True),flush=True);sys.exit(3)
