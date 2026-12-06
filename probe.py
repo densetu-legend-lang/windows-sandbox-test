@@ -33,11 +33,12 @@ _module.__file__ = 'recovery_gate.py'
 sys.modules['recovery_gate'] = _module
 exec(compile(_source, _module.__file__, "exec"), _module.__dict__)
 
-"""Distinct hosted synthetic crash-window observation. NOT AUTHORIZED.
-Only fresh 128MiB blank owned VHD, attach and GPT initialize. No data partition,
-format, letter, Git, AppContainer, WFP, Core, model, local PC, detach or deletion.
-Stop writer after returned receipt but before independent confirmation. Parent
-retains custody; observation is NOT recovery or in-flight interruption proof.
+"""Distinct hosted pre-publication abort-retirement trial. NOT AUTHORIZED.
+Fresh 128 MiB blank owned VHD only. GPT initialization returns, exact writer dies,
+retained parent independently validates blank GPT and both IDs, then one exact
+handle detach. No data partition, format, letter, deletion, Git, AppContainer,
+WFP, Core, model, local PC or old-run recovery. Any uncertainty retains backing.
+Not recovery after all managers die, during provider operations or reboot.
 """
 import ctypes as C
 import hashlib,json,os,pathlib,queue,subprocess,sys,threading,time,uuid
@@ -46,16 +47,19 @@ import volume_guard as G
 import recovery_gate as R
 from virtdisk_backend import P,D,Open,Attach,StorageType,GUID,MICROSOFT,Hold,need,canonical_backing,physical_number
 APPROVED=True
-RUN='R03_VHD_INIT_RETURNED_UNCONFIRMED_OBSERVE_20261206_1'
+RUN='R03_VHD_PREPUBLICATION_ABORT_RETIRE_20261206_1'
 class Native(J.WriteNative):
     def __init__(self):
-        super().__init__()
+        super().__init__();self._detach=self.v.DetachVirtualDisk
+        self._detach.argtypes=[P,D,D];self._detach.restype=D
     def attach_writable_owned(self,h):
         p=Attach(1,0);self.status(self._attach(self.valid_handle(h),None,0x2|0x4,0,C.byref(p),None),'ATTACH_WRITABLE_PERMANENT_NO_LETTER')
     def open_recovery(self,backing):
         st=StorageType(3,GUID.of(MICROSOFT));p=Open();p.version=1;h=P()
         self.status(self._open(C.byref(st),canonical_backing(backing),0x40000|0x80000,0,C.byref(p),C.byref(h)),'OPEN_RECOVERY')
         return self.valid_handle(h)
+    def detach_owned(self,h):
+        permit();self.status(self._detach(self.valid_handle(h),0,0),'DETACH_OWNED')
 
 def permit():
     need(APPROVED is True,'SOURCE_ONLY_NOT_AUTHORIZED');need(J.hosted(),'HOSTED_FIRST_PUSH_REQUIRED')
@@ -164,10 +168,59 @@ def observe_unconfirmed(n,pins,claim,intent,backing,rh,rid,fh,fid):
         need(a==b and first==second and n.physical_path(h).casefold()==device.casefold(),'POST_LOSS_CHANGED')
     finally:n.close(h)
     _,after=J.invoke('observe',str(backing),device);pinned();need(after==a,'AFTER_QUERY_CLOSE_CHANGED')
-    return {'observed_style':'GPT','observed_snapshot_sha256':sha(raw(a)),'virtual_disk_id_exact':True,'legacy_id_stable':True,'legacy_id_changed_from_create':first[0]!=identifier,'original_confirmation_present':False,'recovery_authorized':False}
+    return {'observed_style':'GPT','observed_snapshot_sha256':sha(raw(a)),'virtual_disk_id_exact':True,'legacy_id_stable':True,'legacy_id_changed_from_create':first[0]!=identifier,'original_confirmation_present':False,'recovery_authorized':False},a,first
+
+def retire_blank_owned(n,pins,claim,intent,backing,rh,rid,fh,fid,proc,receipts,obs,ids,attempt):
+    # Separate approved synthetic retirement; never interpret old JSON as authority.
+    permit();need(proc.poll()==1 and proc.pid==intent['writer_pid'],'LIVE_WRITER_STOP_NOT_BOUND')
+    need(attempt=={'detach_attempted':False},'DETACH_NO_REPLAY')
+    c=backing.parent.parent;device=intent['device'];base=claim['baseline']
+    need(ids[1]==uuid.UUID(claim['identifier']) and ids[0].int!=0,'RECOVERY_ID_PAIR')
+    need(str(backing)==claim['backing'] and list(rid)==claim['root_id'] and list(fid)==claim['file_id'],'RECOVERY_CUSTODY_BINDING')
+    def pinned():
+        pins.verify_path(backing.parent,rh,rid,True);pins.verify_path(backing,fh,fid,False)
+        need(list(backing.parent.iterdir())==[backing],'BACKING_FOLDER_CHANGED')
+    guard=guard_for(claim)
+    guard.before_initialize(J.make_observation(base,intent['pre_snapshot'],str(backing),device,str(fid)))
+    h=n.open_recovery(str(backing))
+    ip=None;cp=None
+    try:
+        def current():
+            pinned();need(proc.poll()==1,'WRITER_STOP_CHANGED')
+            need(n.sample(h,True)==ids and n.physical_path(h).casefold()==device.casefold(),'RETIRE_NATIVE_ID_CHANGED')
+            _,o=J.invoke('observe',str(backing),device);pinned()
+            need(o==obs and n.sample(h,True)==ids and n.physical_path(h).casefold()==device.casefold(),'RETIRE_SNAPSHOT_CHANGED')
+            return J.make_observation(base,o,str(backing),device,str(fid))
+        receipts();o=current();guard.before_partition(o)
+        # This fresh guard describes a deliberately abandoned prepublication run.
+        # Its existing abort path is only used after the stricter empty GPT check.
+        guard.phase='HOLD';guard.last_hold='INJECTED_WRITER_LOSS_NO_RESUME'
+        need(guard.abort_detach(o,children_stopped=True,marker_closed=True)==guard.expected_path,'ABORT_GUARD')
+        path=c/'ABORT_DETACH_INTENT.json'
+        r={'run':RUN,'writer_pid':proc.pid,'backing_id':list(fid),'device':device,'claim_sha256':sha(raw(claim)),
+           'init_intent_sha256':sha(raw(intent)),'snapshot_sha256':sha(raw(obs)),'observed_ids':[str(x) for x in ids],
+           'original_confirmation_present':False,'automatic_replay':False,'delete_authorized':False}
+        digest=write_once(path,r);ip,ii=pins.open(path,False)
+        receipts({'ABORT_DETACH_INTENT.json'});current();pins.verify_path(path,ip,ii,False)
+        need(read_record(path)==(r,digest) and proc.poll()==1,'DETACH_FINAL_CUSTODY_CHANGED')
+        attempt['detach_attempted']=True;n.detach_owned(h)
+        need(n.sample(h,False)==ids,'DETACHED_NATIVE_ID_CHANGED')
+    finally:
+        n.close(h)
+    # Independent Storage baseline after closing native handle. No reattach, retry or delete.
+    pinned();_,a=J.invoke('observe',str(backing));need(J.detached(base,a,str(backing)) is True,'DETACHED_BASELINE')
+    pinned();_,b=J.invoke('observe',str(backing));need(a==b and J.detached(base,b,str(backing)) is True,'DETACHED_BASELINE_CHANGED')
+    guard.after_detach(attached=False,backing_file_identity=str(fid),remaining_disks=tuple(J.disk(d) for d in b['disks']),occupied_letters=J.letter_set(b),other_mappings_unchanged=True)
+    receipts({'ABORT_DETACH_INTENT.json'});pins.verify_path(path,ip,ii,False);need(read_record(path)==(r,digest),'DETACH_INTENT_CHANGED')
+    cp_path=c/'ABORT_DETACH_CONFIRMED.json';confirmation={'run':RUN,'intent_sha256':digest,'baseline_sha256':sha(raw(b)),
+        'detached':True,'backing_retained':True,'automatic_replay':False,'delete_authorized':False}
+    cd=write_once(cp_path,confirmation);cp,ci=pins.open(cp_path,False)
+    receipts({'ABORT_DETACH_INTENT.json','ABORT_DETACH_CONFIRMED.json'});pinned();pins.verify_path(cp_path,cp,ci,False)
+    need(read_record(cp_path)==(confirmation,cd) and read_record(path)==(r,digest),'DETACH_CONFIRMATION_CHANGED')
+    return {'detached_baseline_sha256':confirmation['baseline_sha256'],'detach_intent_sha256':digest,'detach_confirmed_sha256':cd,'backing_retained':True}
 
 def run():
-    permit();c=control();need(not os.path.lexists(c),'EXISTING_CONTROL_NO_REPLAY');n=Native();pins=J.RetirePins(n);h=proc=None;checks={};failure=cleanup=None;facts=None;stage='baseline'
+    permit();c=control();need(not os.path.lexists(c),'EXISTING_CONTROL_NO_REPLAY');n=Native();pins=J.RetirePins(n);h=proc=None;checks={};failure=cleanup=None;facts=retirement=None;attempt={'detach_attempted':False};stage='baseline'
     try:
         _,base=J.invoke('observe');need(not base['images'] and not base['target_volumes'] and bool(base['disks']),'BASELINE_SCHEMA');letter=J.free_letter(base)
         c.mkdir(exist_ok=False);ch,cid=pins.open(c,True);root=c/('synthetic-vhd-'+uuid.uuid4().hex);root.mkdir(exist_ok=False);rh,rid=pins.open(root,True)
@@ -179,13 +232,14 @@ def run():
         stage='writer_return';proc=spawn('writer');rs=ready_pipe(proc,65)
         intent,isz=read_record(c/'INIT_INTENT.json');returned,rsha=read_record(c/'INIT_RETURNED.json');need(rsha==rs,'RETURN_FRAME_SHA');verify_returned(claim,cs,intent,isz,returned,proc.pid)
         ip,ii=pins.open(c/'INIT_INTENT.json',False);rp,ri=pins.open(c/'INIT_RETURNED.json',False)
-        def receipts():
+        def receipts(extra=frozenset()):
             for path,h1,id1,dr in ((c,ch,cid,True),(c/'CLAIM.json',cp,ci,False),(c/'INIT_INTENT.json',ip,ii,False),(c/'INIT_RETURNED.json',rp,ri,False)):pins.verify_path(path,h1,id1,dr)
             need(read_record(c/'CLAIM.json')==(claim,cs) and read_record(c/'INIT_INTENT.json')==(intent,isz) and read_record(c/'INIT_RETURNED.json')==(returned,rsha),'RECEIPTS_CHANGED')
-            need(set(x.name for x in c.iterdir())=={'CLAIM.json','INIT_INTENT.json','INIT_RETURNED.json',root.name},'UNEXPECTED_NEXT_STAGE')
+            need(set(x.name for x in c.iterdir())=={'CLAIM.json','INIT_INTENT.json','INIT_RETURNED.json',root.name}|set(extra),'UNEXPECTED_NEXT_STAGE')
         receipts();checks['returned_without_confirmation_bound']=True
         stage='writer_loss';stop(proc);checks['writer_signaled']=True
-        stage='readback';receipts();facts=observe_unconfirmed(n,pins,claim,intent,backing,rh,rid,fh,fid);receipts();checks['independent_unconfirmed_state_observed']=True
+        stage='readback';receipts();facts,snapshot,ids=observe_unconfirmed(n,pins,claim,intent,backing,rh,rid,fh,fid);receipts();checks['independent_unconfirmed_state_observed']=True
+        stage='abort_retirement';retirement=retire_blank_owned(n,pins,claim,intent,backing,rh,rid,fh,fid,proc,receipts,snapshot,ids,attempt);checks['exact_detach_baseline_restored']=True
     except Exception as e:failure=stage+':'+(str(e) if isinstance(e,(Hold,G.Hold)) else type(e).__name__)
     finally:
         try:
@@ -198,8 +252,8 @@ def run():
         finally:
             try:pins.close_all()
             except Exception:cleanup=cleanup or 'PINS_CLOSE_HOLD'
-    ok=failure is None and cleanup is None and set(checks)=={'fresh_owned_backing_bound','returned_without_confirmation_bound','writer_signaled','independent_unconfirmed_state_observed'} and all(checks.values())
-    return dict(status='PASS' if ok else 'HOLD',classification='HOSTED_INIT_RETURNED_UNCONFIRMED_OBSERVATION_ONLY',run=RUN,checks=checks,observation=facts,failure=failure,cleanup_failure=cleanup,backing_may_remain=True,recovery_authorized=False,automatic_replay=False,detach_attempted=False,delete_attempted=False,partition_format_assign_attempted=False,inflight_interruption_proven=False,reboot_recovery_proven=False,all_management_loss_proven=False,core_changed=False,native_pc_proven=False)
+    ok=failure is None and cleanup is None and set(checks)=={'fresh_owned_backing_bound','returned_without_confirmation_bound','writer_signaled','independent_unconfirmed_state_observed','exact_detach_baseline_restored'} and all(checks.values())
+    return dict(status='PASS' if ok else 'HOLD',classification='HOSTED_PREPUBLICATION_ABORT_RETIRE_ONLY_NOT_GENERAL_RECOVERY',run=RUN,checks=checks,observation=facts,retirement=retirement,failure=failure,cleanup_failure=cleanup,backing_may_remain=True,recovery_authorized=False,automatic_replay=False,detach_attempted=attempt['detach_attempted'],delete_attempted=False,partition_format_assign_attempted=False,inflight_interruption_proven=False,reboot_recovery_proven=False,all_management_loss_proven=False,core_changed=False,native_pc_proven=False)
 
 if __name__=='__main__':
     try:
