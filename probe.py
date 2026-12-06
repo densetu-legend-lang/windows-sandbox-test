@@ -33,34 +33,31 @@ _module.__file__ = 'recovery_gate.py'
 sys.modules['recovery_gate'] = _module
 exec(compile(_source, _module.__file__, "exec"), _module.__dict__)
 
-"""Distinct hosted fresh-observer retirement after loss of all storage managers.
-Fresh 128 MiB blank owned VHD only; GPT initialization returns, exact writer
-stops, manager hands off identities then dies. Independent witness holds ONLY
-process handles before loss; reopens and verifies custody after loss and uses
-existing blank-GPT retirement once. No active child, in-flight operation, reboot,
-old-run recovery, deletion, partition, format, letter, Git, AppContainer or WFP.
-Synthetic hosted only; NOT AUTHORIZED. Never use on personal PC or AIKA Core.
+"""Hosted-only synthetic two-role Job custody + permanent VHD retention.
+Fresh blank 128MiB VHD, GPT initialize; no data partition, format, letter,
+AppContainer, WFP, Git, AIKA, local PC, recovery, detach, or delete.
+Worker holds original Job, manager retains query/terminate duplicate; worker
+stops first, child remains live, manager stops, witness observes child signal
+and VHD mapping. Distinct topology, NOT a rerun of single-owner HOLD.
+No conclusion about active disk I/O, causal exit code, reboot or local isolation.
 """
 import ctypes as C
-import hashlib,json,os,pathlib,queue,subprocess,sys,threading,time,uuid
+import hashlib,json,os,pathlib,queue,subprocess,sys,threading,time,uuid,re
 import write_components as J
 import volume_guard as G
 import recovery_gate as R
 from virtdisk_backend import P,D,Open,Attach,StorageType,GUID,MICROSOFT,Hold,need,canonical_backing,physical_number
 APPROVED=True
-RUN='R03_VHD_FRESH_OBSERVER_ABORT_RETIRE_20261206_1'
+RUN='R03_VHD_SHARED_JOB_LAST_HANDLE_RETENTION_20261207_1'
 class Native(J.WriteNative):
     def __init__(self):
-        super().__init__();self._detach=self.v.DetachVirtualDisk
-        self._detach.argtypes=[P,D,D];self._detach.restype=D
+        super().__init__()
     def attach_writable_owned(self,h):
         p=Attach(1,0);self.status(self._attach(self.valid_handle(h),None,0x2|0x4,0,C.byref(p),None),'ATTACH_WRITABLE_PERMANENT_NO_LETTER')
     def open_recovery(self,backing):
         st=StorageType(3,GUID.of(MICROSOFT));p=Open();p.version=1;h=P()
         self.status(self._open(C.byref(st),canonical_backing(backing),0x40000|0x80000,0,C.byref(p),C.byref(h)),'OPEN_RECOVERY')
         return self.valid_handle(h)
-    def detach_owned(self,h):
-        permit();self.status(self._detach(self.valid_handle(h),0,0),'DETACH_OWNED')
 
 def permit():
     need(APPROVED is True,'SOURCE_ONLY_NOT_AUTHORIZED');need(J.hosted(),'HOSTED_FIRST_PUSH_REQUIRED')
@@ -173,100 +170,123 @@ def observe_unconfirmed(n,pins,claim,intent,backing,rh,rid,fh,fid):
     _,after=J.invoke('observe',str(backing),device);pinned();need(after==a,'AFTER_QUERY_CLOSE_CHANGED')
     return {'observed_style':'GPT','observed_snapshot_sha256':sha(raw(a)),'virtual_disk_id_exact':True,'legacy_id_stable':True,'legacy_id_changed_from_create':first[0]!=identifier,'original_confirmation_present':False,'recovery_authorized':False},a,first
 
-def retire_blank_owned(n,pins,claim,intent,backing,rh,rid,fh,fid,proc,receipts,obs,ids,attempt):
-    # Separate approved synthetic retirement; never interpret old JSON as authority.
-    permit();need(proc.poll()==1 and proc.pid==intent['writer_pid'],'LIVE_WRITER_STOP_NOT_BOUND')
-    need(attempt=={'detach_attempted':False},'DETACH_NO_REPLAY')
-    c=backing.parent.parent;device=intent['device'];base=claim['baseline']
-    need(ids[1]==uuid.UUID(claim['identifier']) and ids[0].int!=0,'RECOVERY_ID_PAIR')
-    need(str(backing)==claim['backing'] and list(rid)==claim['root_id'] and list(fid)==claim['file_id'],'RECOVERY_CUSTODY_BINDING')
-    def pinned():
-        pins.verify_path(backing.parent,rh,rid,True);pins.verify_path(backing,fh,fid,False)
-        need(list(backing.parent.iterdir())==[backing],'BACKING_FOLDER_CHANGED')
-    guard=guard_for(claim)
-    guard.before_initialize(J.make_observation(base,intent['pre_snapshot'],str(backing),device,str(fid)))
-    h=n.open_recovery(str(backing))
-    ip=None;cp=None
-    try:
-        def current():
-            pinned();need(proc.poll()==1,'WRITER_STOP_CHANGED')
-            need(n.sample(h,True)==ids and n.physical_path(h).casefold()==device.casefold(),'RETIRE_NATIVE_ID_CHANGED')
-            _,o=J.invoke('observe',str(backing),device);pinned()
-            need(o==obs and n.sample(h,True)==ids and n.physical_path(h).casefold()==device.casefold(),'RETIRE_SNAPSHOT_CHANGED')
-            return J.make_observation(base,o,str(backing),device,str(fid))
-        receipts();o=current();guard.before_partition(o)
-        # This fresh guard describes a deliberately abandoned prepublication run.
-        # Its existing abort path is only used after the stricter empty GPT check.
-        guard.phase='HOLD';guard.last_hold='INJECTED_WRITER_LOSS_NO_RESUME'
-        need(guard.abort_detach(o,children_stopped=True,marker_closed=True)==guard.expected_path,'ABORT_GUARD')
-        path=c/'ABORT_DETACH_INTENT.json'
-        r={'run':RUN,'writer_pid':proc.pid,'backing_id':list(fid),'device':device,'claim_sha256':sha(raw(claim)),
-           'init_intent_sha256':sha(raw(intent)),'snapshot_sha256':sha(raw(obs)),'observed_ids':[str(x) for x in ids],
-           'original_confirmation_present':False,'automatic_replay':False,'delete_authorized':False}
-        digest=write_once(path,r);ip,ii=pins.open(path,False)
-        receipts({'ABORT_DETACH_INTENT.json'});current();pins.verify_path(path,ip,ii,False)
-        need(read_record(path)==(r,digest) and proc.poll()==1,'DETACH_FINAL_CUSTODY_CHANGED')
-        attempt['detach_attempted']=True;n.detach_owned(h)
-        need(n.sample(h,False)==ids,'DETACHED_NATIVE_ID_CHANGED')
-    finally:
-        n.close(h)
-    # Independent Storage baseline after closing native handle. No reattach, retry or delete.
-    pinned();_,a=J.invoke('observe',str(backing));need(J.detached(base,a,str(backing)) is True,'DETACHED_BASELINE')
-    pinned();_,b=J.invoke('observe',str(backing));need(a==b and J.detached(base,b,str(backing)) is True,'DETACHED_BASELINE_CHANGED')
-    guard.after_detach(attached=False,backing_file_identity=str(fid),remaining_disks=tuple(J.disk(d) for d in b['disks']),occupied_letters=J.letter_set(b),other_mappings_unchanged=True)
-    receipts({'ABORT_DETACH_INTENT.json'});pins.verify_path(path,ip,ii,False);need(read_record(path)==(r,digest),'DETACH_INTENT_CHANGED')
-    cp_path=c/'ABORT_DETACH_CONFIRMED.json';confirmation={'run':RUN,'intent_sha256':digest,'baseline_sha256':sha(raw(b)),
-        'detached':True,'backing_retained':True,'automatic_replay':False,'delete_authorized':False}
-    cd=write_once(cp_path,confirmation);cp,ci=pins.open(cp_path,False)
-    receipts({'ABORT_DETACH_INTENT.json','ABORT_DETACH_CONFIRMED.json'});pinned();pins.verify_path(cp_path,cp,ci,False)
-    need(read_record(cp_path)==(confirmation,cd) and read_record(path)==(r,digest),'DETACH_CONFIRMATION_CHANGED')
-    return {'detached_baseline_sha256':confirmation['baseline_sha256'],'detach_intent_sha256':digest,'detach_confirmed_sha256':cd,'backing_retained':True}
+import ctypes.wintypes as W
+B=C.c_int32; S=C.c_size_t; Q=C.c_int64
+class Basic(C.Structure):_fields_=[('a',Q),('b',Q),('flags',D),('min',S),('max',S),('active',D),('affinity',S),('priority',D),('scheduling',D)]
+class Extended(C.Structure):_fields_=[('basic',Basic),('io',C.c_uint64*6),('memory',S*4)]
+class Accounting(C.Structure):_fields_=[('times',Q*4),('faults',D),('total',D),('active',D),('terminated',D)]
+class Startup(C.Structure):_fields_=[('cb',D),('reserved',P),('desktop',P),('title',P),('x',D),('y',D),('xs',D),('ys',D),('xc',D),('yc',D),('fill',D),('flags',D),('show',C.c_uint16),('reserved2len',C.c_uint16),('reserved2',P),('stdin',P),('stdout',P),('stderr',P)]
+class StartupEx(C.Structure):_fields_=[('startup',Startup),('attrs',P)]
+class PI(C.Structure):_fields_=[('process',P),('thread',P),('pid',D),('tid',D)]
 
-def manager():
-    permit();c=control();need(not os.path.lexists(c),'EXISTING_CONTROL_NO_REPLAY');n=Native();pins=J.RetirePins(n);h=proc=None;checks={};failure=cleanup=None;stage='baseline'
-    try:
-        _,base=J.invoke('observe');need(not base['images'] and not base['target_volumes'] and bool(base['disks']),'BASELINE_SCHEMA');letter=J.free_letter(base)
-        c.mkdir(exist_ok=False);ch,cid=pins.open(c,True);root=c/('synthetic-vhd-'+uuid.uuid4().hex);root.mkdir(exist_ok=False);rh,rid=pins.open(root,True)
-        backing=root/'empty.vhdx';identifier=uuid.uuid4();h=n.create_empty(str(backing),identifier);fh,fid=pins.open(backing,False);need(n.sample(h,False)==(identifier,identifier),'FRESH_ID');n.close(h);h=None
-        h=n.open_recovery(str(backing));need(n.sample(h,False)==(identifier,identifier),'RECOVERY_PREFLIGHT');n.close(h);h=None
-        need(J.invoke('observe')[1]==base,'BEFORE_ATTACH_BASELINE');checks['fresh_owned_backing_bound']=True
-        claim={'run':RUN,'parent':os.getpid(),'source':file_sha(),'backing':str(backing),'identifier':str(identifier),'root_id':list(rid),'file_id':list(fid),'baseline':base,'letter':letter}
-        cs=write_once(c/'CLAIM.json',claim);cp,ci=pins.open(c/'CLAIM.json',False)
-        stage='writer_return';proc=spawn('writer');rs=ready_pipe(proc,65)
-        intent,isz=read_record(c/'INIT_INTENT.json');returned,rsha=read_record(c/'INIT_RETURNED.json');need(rsha==rs,'RETURN_FRAME_SHA');verify_returned(claim,cs,intent,isz,returned,proc.pid)
-        ip,ii=pins.open(c/'INIT_INTENT.json',False);rp,ri=pins.open(c/'INIT_RETURNED.json',False)
-        def receipts(extra=frozenset()):
-            for path,h1,id1,dr in ((c,ch,cid,True),(c/'CLAIM.json',cp,ci,False),(c/'INIT_INTENT.json',ip,ii,False),(c/'INIT_RETURNED.json',rp,ri,False)):pins.verify_path(path,h1,id1,dr)
-            need(read_record(c/'CLAIM.json')==(claim,cs) and read_record(c/'INIT_INTENT.json')==(intent,isz) and read_record(c/'INIT_RETURNED.json')==(returned,rsha),'RECEIPTS_CHANGED')
-            need(set(x.name for x in c.iterdir())=={'CLAIM.json','INIT_INTENT.json','INIT_RETURNED.json',root.name}|set(extra),'UNEXPECTED_NEXT_STAGE')
-        receipts();checks['returned_without_confirmation_bound']=True
-        stage='writer_loss';stop(proc);checks['writer_signaled']=True
-        # Writer completed the one synchronous storage call and is now dead.
-        # Keep all existing pins until the outer witness kills this manager.
-        stage='handoff';receipts();k=process_api();wid=process_identity(k,P(int(proc._handle)));mid=process_identity(k,P(k.GetCurrentProcess()))
-        need(wid['pid']==proc.pid and mid['pid']==os.getpid() and proc.poll()==1,'MANAGER_ROLE_IDENTITIES')
-        payload={'run':RUN,'source':file_sha(),'manager':mid,'writer':wid,'writer_exit':1,
-                 'receipt_hashes':{'CLAIM.json':cs,'INIT_INTENT.json':isz,'INIT_RETURNED.json':rsha},
-                 'file_ids':{'control':list(cid),'root':list(rid),'backing':list(fid),'CLAIM.json':list(ci),'INIT_INTENT.json':list(ii),'INIT_RETURNED.json':list(ri)},
-                 'writer_stopped':True,'no_publication':True,'recovery_authorized':False}
-        path=c/'FRESH_HANDOFF.json';hs=write_once(path,payload);hp,hi=pins.open(path,False)
-        receipts({'FRESH_HANDOFF.json'});pins.verify_path(path,hp,hi,False);need(read_record(path)==(payload,hs),'MANAGER_HANDOFF_CHANGED')
-        print(json.dumps({'role':'manager','pid':os.getpid(),'run':RUN,'kind':'READY','ready_sha':hs,'handoff_id':list(hi)}),flush=True)
-        sys.stdin.buffer.read(1);raise Hold('MANAGER_PIPE_ENDED')
-    except Exception as e:failure=stage+':'+(str(e) if isinstance(e,(Hold,G.Hold)) else type(e).__name__)
-    finally:
+ACTIVE_MARKER='ACTIVE_CHILD_READY.bin'
+ACTIVE_EXIT=73
+ACTIVE_SLEEP=120
+# Fixed synthetic process: exclusive marker in the new owned control directory,
+# then bounded sleep. It cannot run arbitrary commands or write the VHD.
+ACTIVE_CODE="import os,sys,time\np=sys.argv[1]; pending=p+'.pending'; nonce=sys.argv[2]\nif os.path.lexists(p): raise FileExistsError(p)\ndata=(nonce+':'+str(os.getpid())+'\\n').encode('ascii')\nwith open(pending,'xb') as f:\n    if f.write(data)!=len(data): raise OSError('short marker write')\n    f.flush(); os.fsync(f.fileno())\n# Windows rename refuses an existing destination. Only publish the completed marker.\nif os.path.lexists(p): raise FileExistsError(p)\nos.rename(pending,p)\ntime.sleep(120); sys.exit(73)\n"
+
+def native_api(k,name,args,rest=B):
+    f=getattr(k,name);f.argtypes=args;f.restype=rest;return f
+
+def native_checked(ok,label):
+    need(ok,label+'_WIN32_'+str(C.get_last_error()))
+
+def process_facts(k,h):
+    pid=native_api(k,'GetProcessId',[P],D)(h)
+    t=[W.FILETIME() for _ in range(4)]
+    native_checked(native_api(k,'GetProcessTimes',[P,*([C.POINTER(W.FILETIME)]*4)])(h,*[C.byref(x) for x in t]),'ACTIVE_PROCESS_TIMES')
+    creation=(int(t[0].dwHighDateTime)<<32)|int(t[0].dwLowDateTime)
+    need(pid>0 and creation>0,'ACTIVE_PROCESS_IDENTITY')
+    return {'pid':int(pid),'creation_filetime':creation}
+
+def marker_bytes(nonce,pid):
+    return (nonce+':'+str(pid)+'\n').encode('ascii')
+
+def marker_check(c,nonce,pid):
+    p=c/ACTIVE_MARKER;need(not os.path.lexists(str(p)+'.pending'),'ACTIVE_MARKER_NOT_PUBLISHED');st=J.plain(p,False);expected=marker_bytes(nonce,pid)
+    need(st.st_nlink==1 and st.st_size==len(expected) and p.read_bytes()==expected,'ACTIVE_CHILD_MARKER')
+    return sha(expected)
+
+class ActiveJob:
+    def __init__(self,c):
+        permit();need(C.sizeof(P)==8 and [C.sizeof(t) for t in (Basic,Extended,Accounting,Startup,StartupEx,PI)]==[64,144,48,104,112,24],'ACTIVE_JOB_ABI')
+        self.c=c;self.k=C.WinDLL('kernel32.dll',winmode=0x800,use_last_error=True);self.job=P();self.pi=PI();self.identity=None
+        self.wait=native_api(self.k,'WaitForSingleObject',[P,D],D);self.close=native_api(self.k,'CloseHandle',[P]);self.query=native_api(self.k,'QueryInformationJobObject',[P,C.c_int,P,D,P])
+    def active(self):
+        state=Accounting();native_checked(self.query(self.job,1,C.byref(state),C.sizeof(state),None),'ACTIVE_ACCOUNTING')
+        limits=Extended();native_checked(self.query(self.job,9,C.byref(limits),C.sizeof(limits),None),'ACTIVE_LIMITS')
+        member=B();native_checked(native_api(self.k,'IsProcessInJob',[P,P,C.POINTER(B)])(self.pi.process,self.job,C.byref(member)),'ACTIVE_MEMBERSHIP')
+        # Preserve every old predicate; distinguish the exact failing observation.
+        need(limits.basic.flags==0x2000,f'ACTIVE_JOB_FLAGS_{limits.basic.flags}')
+        need(state.total==1,f'ACTIVE_JOB_TOTAL_{state.total}')
+        need(state.active==1,f'ACTIVE_JOB_ACTIVE_{state.active}')
+        need(member.value==1,'ACTIVE_JOB_MEMBER_MISMATCH')
+        wait=self.wait(self.pi.process,0);need(wait==258,f'ACTIVE_JOB_WAIT_{wait}')
+        need(process_facts(self.k,self.pi.process)==self.identity,'ACTIVE_JOB_PROCESS_ID_CHANGED')
+        return True
+    def start(self):
+        # Created only once, unnamed, noninheritable. Child is assigned at
+        # process creation, not after resuming. No Job handle escapes manager.
+        need(not self.job.value and not self.pi.process,'ACTIVE_JOB_NO_REPLAY');need(not os.path.lexists(self.c/ACTIVE_MARKER) and not os.path.lexists(str(self.c/ACTIVE_MARKER)+'.pending'),'ACTIVE_MARKER_EXISTS')
+        self.job=P(native_api(self.k,'CreateJobObjectW',[P,C.c_wchar_p],P)(None,None));need(self.job.value not in (None,0,P(-1).value),'ACTIVE_JOB_CREATE')
+        flags=D();native_checked(native_api(self.k,'GetHandleInformation',[P,C.POINTER(D)])(self.job,C.byref(flags)),'ACTIVE_JOB_HANDLE_FLAGS');need(flags.value&1==0,'ACTIVE_JOB_INHERITABLE')
+        limits=Extended();limits.basic.flags=0x2000
+        native_checked(native_api(self.k,'SetInformationJobObject',[P,C.c_int,P,D])(self.job,9,C.byref(limits),C.sizeof(limits)),'ACTIVE_JOB_LIMIT')
+        init=native_api(self.k,'InitializeProcThreadAttributeList',[P,D,D,C.POINTER(S)]);update=native_api(self.k,'UpdateProcThreadAttribute',[P,D,S,P,S,P,P]);delete=native_api(self.k,'DeleteProcThreadAttributeList',[P],None)
+        size=S();init(None,1,0,C.byref(size));need(0<size.value<65536,'ACTIVE_ATTR_SIZE');attrs=C.create_string_buffer(size.value);native_checked(init(attrs,1,0,C.byref(size)),'ACTIVE_ATTR_INIT')
+        nonce=uuid.uuid4().hex
         try:
-            if proc is not None:
-                if proc.poll() is None:proc.kill();proc.wait(timeout=8)
-                for f in (proc.stdin,proc.stdout):
-                    if f is not None:f.close()
-            if h is not None:n.close(h)
-        except Exception:cleanup='EXACT_WRITER_OR_HANDLE_STOP_HOLD'
-        finally:
-            try:pins.close_all()
-            except Exception:cleanup=cleanup or 'PINS_CLOSE_HOLD'
-    print(json.dumps({'role':'manager','pid':os.getpid(),'run':RUN,'kind':'HOLD','code':str(failure or cleanup or 'MANAGER_UNEXPECTED_END')[:120]}),flush=True)
-    return 3
+            jobs=(P*1)(self.job.value);native_checked(update(attrs,0,0x0002000d,C.byref(jobs),C.sizeof(jobs),None,None),'ACTIVE_JOB_LIST')
+            si=StartupEx();si.startup.cb=C.sizeof(si);si.attrs=C.cast(attrs,P)
+            cmd=C.create_unicode_buffer(subprocess.list2cmdline([sys.executable,'-I','-B','-S','-c',ACTIVE_CODE,str(self.c/ACTIVE_MARKER),nonce]))
+            system=os.environ['SystemRoot'];env=C.create_unicode_buffer('\0'.join(k+'='+v for k,v in sorted({'SystemRoot':system,'WINDIR':system,'PATH':system+'\\System32','TEMP':str(self.c),'TMP':str(self.c)}.items(),key=lambda x:x[0].upper()))+'\0\0')
+            native_checked(native_api(self.k,'CreateProcessW',[C.c_wchar_p,C.c_wchar_p,P,P,B,D,P,C.c_wchar_p,C.POINTER(StartupEx),C.POINTER(PI)])(sys.executable,cmd,None,None,False,0x00080000|0x400|4|0x00000008,env,str(self.c),C.byref(si),C.byref(self.pi)),'ACTIVE_CREATE_SUSPENDED')
+            self.identity=process_facts(self.k,self.pi.process);need(self.identity['pid']==self.pi.pid,'ACTIVE_PID');self.active()
+            need(native_api(self.k,'ResumeThread',[P],D)(self.pi.thread)==1,'ACTIVE_RESUME_COUNT')
+        finally:delete(attrs)
+        deadline=time.monotonic()+8
+        while not os.path.lexists(self.c/ACTIVE_MARKER):
+            need(self.wait(self.pi.process,0)==258 and time.monotonic()<deadline,'ACTIVE_READY_TIMEOUT');time.sleep(.03)
+        # A published marker must be complete; never retry an invalid receipt.
+        digest=marker_check(self.c,nonce,self.pi.pid)
+        self.active();return dict(identity=self.identity,nonce=nonce,marker_sha256=digest,kill_on_close=True,creation_time_job=True,no_inherited_handles=True,active_at_handoff=True)
+    def close_on_hold(self):
+        # Manager failure before deliberate loss: stop only the owned job and
+        # exact created process if necessary; never detach or delete storage.
+        if self.job.value:
+            native_checked(self.close(self.job),'ACTIVE_JOB_CLOSE');self.job=P()
+        if self.pi.process:
+            if self.wait(self.pi.process,5000)!=0:
+                native_checked(native_api(self.k,'TerminateProcess',[P,D])(self.pi.process,1),'ACTIVE_EXACT_CHILD_STOP')
+                need(self.wait(self.pi.process,5000)==0,'ACTIVE_EXACT_CHILD_WAIT')
+            native_checked(self.close(self.pi.process),'ACTIVE_PROCESS_CLOSE');self.pi.process=None
+        if self.pi.thread:native_checked(self.close(self.pi.thread),'ACTIVE_THREAD_CLOSE');self.pi.thread=None
+
+class ChildWitness:
+    # No Job handle and no disk handle. Query/synchronization rights only.
+    def __init__(self,c,active):
+        self.k=C.WinDLL('kernel32.dll',winmode=0x800,use_last_error=True);self.h=P();self.active=active;self.c=c
+        self.wait=native_api(self.k,'WaitForSingleObject',[P,D],D);self.close_handle=native_api(self.k,'CloseHandle',[P]);self.code=native_api(self.k,'GetExitCodeProcess',[P,C.POINTER(D)])
+        try:
+            self.h=P(native_api(self.k,'OpenProcess',[D,B,D],P)(0x00101000,False,active['identity']['pid']));need(self.h.value not in (None,0,P(-1).value),'WITNESS_CHILD_OPEN');self.live()
+        except BaseException:self.close();raise
+    def live(self):
+        need(process_facts(self.k,self.h)==self.active['identity'] and self.wait(self.h,0)==258,'WITNESS_CHILD_NOT_LIVE')
+        value=D();native_checked(self.code(self.h,C.byref(value)),'WITNESS_CHILD_CODE');need(value.value==259,'WITNESS_CHILD_EXITED')
+        need(marker_check(self.c,self.active['nonce'],self.active['identity']['pid'])==self.active['marker_sha256'],'WITNESS_MARKER_CHANGED');return True
+    def stopped(self):
+        need(self.wait(self.h,8000)==0 and process_facts(self.k,self.h)==self.active['identity'],'WITNESS_CHILD_STOP_UNCONFIRMED')
+        value=D();native_checked(self.code(self.h,C.byref(value)),'WITNESS_CHILD_EXIT_CODE');return int(value.value)
+    def close(self):
+        if self.h.value:native_checked(self.close_handle(self.h),'WITNESS_CLOSE');self.h=P()
+
+
+def validate_active(a,pid):
+    need(type(a) is dict and set(a)=={'identity','nonce','marker_sha256','kill_on_close','creation_time_job','no_inherited_handles','active_at_handoff'},'ACTIVE_SCHEMA')
+    i=a['identity'];need(type(i) is dict and set(i)=={'pid','creation_filetime'} and all(type(x) is int and x>0 for x in i.values()) and i['pid']!=pid,'ACTIVE_ID')
+    need(type(a['nonce']) is str and re.fullmatch('[0-9a-f]{32}',a['nonce']) is not None,'ACTIVE_NONCE')
+    need(a['marker_sha256']==sha(marker_bytes(a['nonce'],i['pid'])) and all(a[k] is True for k in ('kill_on_close','creation_time_job','no_inherited_handles','active_at_handoff')),'ACTIVE_EVIDENCE')
 
 # Live retained process identity is not inferred from an old receipt or PID.
 import ctypes.wintypes as W
@@ -284,13 +304,114 @@ def valid_identity(o):return type(o) is dict and set(o)=={'pid','creation_fileti
 def valid_file_id(o):return type(o) is list and len(o)==3 and all(type(v) is int and 0<=v<=0xffffffff for v in o)
 def valid_sha(o):return type(o) is str and len(o)==64 and all(ch in '0123456789abcdef' for ch in o)
 
-def validate_handoff(o,mid):
-    need(type(o) is dict and set(o)=={'run','source','manager','writer','writer_exit','receipt_hashes','file_ids','writer_stopped','no_publication','recovery_authorized'},'HANDOFF_SCHEMA')
-    need(o['run']==RUN and o['source']==file_sha() and valid_identity(o['manager']) and o['manager']==mid and valid_identity(o['writer']) and o['writer']['pid'] not in (mid['pid'],os.getpid()),'HANDOFF_ROLES')
-    need(type(o['writer_exit']) is int and o['writer_exit']==1 and o['writer_stopped'] is True and o['no_publication'] is True and o['recovery_authorized'] is False,'HANDOFF_AUTHORITY')
-    need(type(o['receipt_hashes']) is dict and set(o['receipt_hashes'])=={'CLAIM.json','INIT_INTENT.json','INIT_RETURNED.json'} and all(valid_sha(v) for v in o['receipt_hashes'].values()),'HANDOFF_HASHES')
-    need(type(o['file_ids']) is dict and set(o['file_ids'])=={'control','root','backing','CLAIM.json','INIT_INTENT.json','INIT_RETURNED.json'} and all(valid_file_id(v) for v in o['file_ids'].values()) and len({tuple(v) for v in o['file_ids'].values()})==6,'HANDOFF_FILE_IDS')
-    return True
+
+def validate_offer(o,worker):
+    need(type(o) is dict and set(o)=={'run','source','worker','active','job_handle'},'JOB_OFFER_SCHEMA')
+    need(o['run']==RUN and o['source']==file_sha() and o['worker']==worker and valid_identity(worker),'JOB_OFFER_ID')
+    need(type(o['job_handle']) is int and 4<=o['job_handle']<=0x7fffffffffffffff and o['job_handle']%4==0,'JOB_HANDLE_VALUE')
+    validate_active(o['active'],worker['pid']);return True
+
+def jobworker():
+    job=None;stage='permit';err=None
+    try:
+        permit();c=control();claim,_,_,_=read_claim(c);need(claim['parent']==os.getppid(),'JOB_WORKER_PARENT')
+        stage='active_job';job=ActiveJob(c);active=job.start();job.active()
+        k=process_api();me=process_identity(k,P(k.GetCurrentProcess()))
+        offer={'run':RUN,'source':file_sha(),'worker':me,'active':active,'job_handle':job.job.value};validate_offer(offer,me)
+        stage='offer';h=write_once(c/'ACTIVE_JOB_OFFER.json',offer)
+        print(json.dumps({'role':'jobworker','pid':os.getpid(),'run':RUN,'kind':'READY','ready_sha':h}),flush=True)
+        sys.stdin.buffer.read(1);raise Hold('JOB_WORKER_PIPE_ENDED')
+    except Exception as e:err=stage+'_'+(str(e) if isinstance(e,Hold) and str(e).isascii() and str(e).replace('_','').isalnum() else type(e).__name__)
+    finally:
+        if job is not None:
+            try:job.close_on_hold()
+            except Exception:err='JOB_WORKER_CLEANUP_HOLD'
+    print(json.dumps({'role':'jobworker','pid':os.getpid(),'run':RUN,'kind':'HOLD','code':str(err)[:120]}),flush=True);return 3
+
+class SharedJob:
+    def __init__(self,c,k,worker,offer):
+        self.k=k;self.h=P();self.child=None
+        try:
+            need(worker.poll() is None and process_identity(k,P(int(worker._handle)))==offer['worker'],'JOB_WORKER_ID')
+            f=native_api(k,'DuplicateHandle',[P,P,P,C.POINTER(P),D,B,D]);native_checked(f(P(int(worker._handle)),P(offer['job_handle']),P(k.GetCurrentProcess()),C.byref(self.h),0x000c,False,0),'JOB_DUPLICATE_RESTRICTED')
+            flags=D();native_checked(native_api(k,'GetHandleInformation',[P,C.POINTER(D)])(self.h,C.byref(flags)),'DUP_JOB_FLAGS');need(flags.value&1==0,'DUP_JOB_INHERITABLE')
+            self.child=ChildWitness(c,offer['active']);self.live()
+        except BaseException:self.close();raise
+    def live(self):
+        need(self.child.live(),'SHARED_CHILD_NOT_LIVE');limits=Extended();state=Accounting();member=B()
+        q=native_api(self.k,'QueryInformationJobObject',[P,C.c_int,P,D,P]);native_checked(q(self.h,9,C.byref(limits),C.sizeof(limits),None),'SHARED_JOB_LIMITS');native_checked(q(self.h,1,C.byref(state),C.sizeof(state),None),'SHARED_JOB_ACCOUNTING')
+        native_checked(native_api(self.k,'IsProcessInJob',[P,P,C.POINTER(B)])(self.child.h,self.h,C.byref(member)),'SHARED_JOB_MEMBERSHIP');need(limits.basic.flags==0x2000 and state.total==1 and state.active==1 and member.value==1,'SHARED_JOB_STATE');return True
+    def close(self):
+        if self.h.value:native_checked(self.k.CloseHandle(self.h),'SHARED_JOB_CLOSE');self.h=P()
+        if self.child is not None:self.child.close();self.child=None
+
+def validate_shared_handoff(o,mid):
+    need(type(o) is dict and set(o)=={'run','source','manager','writer','writer_exit','receipt_hashes','file_ids','writer_stopped','no_publication','recovery_authorized','job_worker','active','job_offer_sha256','job_offer_id','marker_id','first_owner_loss_child_live','preloss_snapshot_sha256','preloss_ids'},'HANDOFF_SCHEMA')
+    need(o['run']==RUN and o['source']==file_sha() and o['manager']==mid and valid_identity(mid) and valid_identity(o['writer']) and valid_identity(o['job_worker']),'HANDOFF_ROLES')
+    need(valid_sha(o['preloss_snapshot_sha256']) and type(o['preloss_ids']) is list and len(o['preloss_ids'])==2 and all(type(x) is str and str(uuid.UUID(x))==x and uuid.UUID(x).int!=0 for x in o['preloss_ids']),'PRELOSS_OBSERVATION');validate_active(o['active'],o['job_worker']['pid']);need(len({mid['pid'],o['writer']['pid'],o['job_worker']['pid'],o['active']['identity']['pid'],os.getpid()})==5,'ROLE_ALIAS')
+    need(type(o['writer_exit']) is int and o['writer_exit']==1 and o['writer_stopped'] is True and o['no_publication'] is True and o['recovery_authorized'] is False and o['first_owner_loss_child_live'] is True,'HANDOFF_STATE')
+    need(type(o['receipt_hashes']) is dict and set(o['receipt_hashes'])=={'CLAIM.json','INIT_INTENT.json','INIT_RETURNED.json'} and all(valid_sha(v) for v in o['receipt_hashes'].values()) and valid_sha(o['job_offer_sha256']),'HANDOFF_HASHES')
+    need(type(o['file_ids']) is dict and set(o['file_ids'])=={'control','root','backing','CLAIM.json','INIT_INTENT.json','INIT_RETURNED.json'} and all(valid_file_id(v) for v in [*o['file_ids'].values(),o['job_offer_id'],o['marker_id']]) and len({tuple(v) for v in [*o['file_ids'].values(),o['job_offer_id'],o['marker_id']]})==8,'HANDOFF_FILE_IDS');return True
+def manager():
+    permit();c=control();need(not os.path.lexists(c),'EXISTING_CONTROL_NO_REPLAY');n=Native();pins=J.RetirePins(n);h=proc=worker=job=None;checks={};failure=cleanup=None;stage='baseline'
+    try:
+        _,base=J.invoke('observe');need(not base['images'] and not base['target_volumes'] and bool(base['disks']),'BASELINE_SCHEMA');letter=J.free_letter(base)
+        c.mkdir(exist_ok=False);ch,cid=pins.open(c,True);root=c/('synthetic-vhd-'+uuid.uuid4().hex);root.mkdir(exist_ok=False);rh,rid=pins.open(root,True)
+        backing=root/'empty.vhdx';identifier=uuid.uuid4();h=n.create_empty(str(backing),identifier);fh,fid=pins.open(backing,False);need(n.sample(h,False)==(identifier,identifier),'FRESH_ID');n.close(h);h=None
+        h=n.open_recovery(str(backing));need(n.sample(h,False)==(identifier,identifier),'RECOVERY_PREFLIGHT');n.close(h);h=None
+        need(J.invoke('observe')[1]==base,'BEFORE_ATTACH_BASELINE');checks['fresh_owned_backing_bound']=True
+        claim={'run':RUN,'parent':os.getpid(),'source':file_sha(),'backing':str(backing),'identifier':str(identifier),'root_id':list(rid),'file_id':list(fid),'baseline':base,'letter':letter}
+        cs=write_once(c/'CLAIM.json',claim);cp,ci=pins.open(c/'CLAIM.json',False)
+        stage='writer_return';proc=spawn('writer');rs=ready_pipe(proc,65)
+        intent,isz=read_record(c/'INIT_INTENT.json');returned,rsha=read_record(c/'INIT_RETURNED.json');need(rsha==rs,'RETURN_FRAME_SHA');verify_returned(claim,cs,intent,isz,returned,proc.pid)
+        ip,ii=pins.open(c/'INIT_INTENT.json',False);rp,ri=pins.open(c/'INIT_RETURNED.json',False)
+        def receipts(extra=frozenset()):
+            for path,h1,id1,dr in ((c,ch,cid,True),(c/'CLAIM.json',cp,ci,False),(c/'INIT_INTENT.json',ip,ii,False),(c/'INIT_RETURNED.json',rp,ri,False)):pins.verify_path(path,h1,id1,dr)
+            need(read_record(c/'CLAIM.json')==(claim,cs) and read_record(c/'INIT_INTENT.json')==(intent,isz) and read_record(c/'INIT_RETURNED.json')==(returned,rsha),'RECEIPTS_CHANGED')
+            need(set(x.name for x in c.iterdir())=={'CLAIM.json','INIT_INTENT.json','INIT_RETURNED.json',root.name}|set(extra),'UNEXPECTED_NEXT_STAGE')
+        receipts();checks['returned_without_confirmation_bound']=True
+        stage='writer_loss';stop(proc);checks['writer_signaled']=True
+        stage='shared_job';receipts();k=process_api();wid=process_identity(k,P(int(proc._handle)));mid=process_identity(k,P(k.GetCurrentProcess()))
+        worker=spawn('jobworker');worker_id=process_identity(k,P(int(worker._handle)));offer_sha=ready_pipe(worker,20,'jobworker')
+        offer,osz=read_record(c/'ACTIVE_JOB_OFFER.json');need(offer_sha==osz,'JOB_OFFER_SHA');validate_offer(offer,worker_id)
+        op,oi=pins.open(c/'ACTIVE_JOB_OFFER.json',False);mp,mi=pins.open(c/ACTIVE_MARKER,False)
+        extras={'ACTIVE_JOB_OFFER.json',ACTIVE_MARKER};receipts(extras)
+        job=SharedJob(c,k,worker,offer);job.live();need(worker.poll() is None,'JOB_WORKER_NOT_LIVE')
+        # First handle owner is deliberately lost. The retained duplicate must
+        # keep the Job alive; the witness has never held a Job handle.
+        stage='first_owner_loss';stop(worker);need(process_identity(k,P(int(worker._handle)))==worker_id,'JOB_WORKER_ID_CHANGED');job.live()
+        need(read_record(c/'ACTIVE_JOB_OFFER.json')==(offer,osz),'JOB_OFFER_CHANGED');pins.verify_path(c/'ACTIVE_JOB_OFFER.json',op,oi,False);pins.verify_path(c/ACTIVE_MARKER,mp,mi,False)
+        stage='preloss_readback';pre,_,preids=observe_unconfirmed(n,pins,claim,intent,backing,rh,rid,fh,fid);job.live();receipts(extras)
+        stage='handoff';receipts(extras)
+        need(wid['pid']==proc.pid and mid['pid']==os.getpid() and proc.poll()==1,'MANAGER_ROLE_IDENTITIES')
+        payload={'run':RUN,'source':file_sha(),'manager':mid,'writer':wid,'writer_exit':1,
+                 'receipt_hashes':{'CLAIM.json':cs,'INIT_INTENT.json':isz,'INIT_RETURNED.json':rsha},
+                 'file_ids':{'control':list(cid),'root':list(rid),'backing':list(fid),'CLAIM.json':list(ci),'INIT_INTENT.json':list(ii),'INIT_RETURNED.json':list(ri)},
+                 'writer_stopped':True,'no_publication':True,'recovery_authorized':False,
+                 'job_worker':worker_id,'active':offer['active'],'job_offer_sha256':osz,'job_offer_id':list(oi),'marker_id':list(mi),'first_owner_loss_child_live':True,'preloss_snapshot_sha256':pre['observed_snapshot_sha256'],'preloss_ids':[str(x) for x in preids]}
+        path=c/'FRESH_HANDOFF.json';hs=write_once(path,payload);hp,hi=pins.open(path,False)
+        receipts(extras|{'FRESH_HANDOFF.json'});job.live();pins.verify_path(path,hp,hi,False);need(read_record(path)==(payload,hs),'MANAGER_HANDOFF_CHANGED')
+        print(json.dumps({'role':'manager','pid':os.getpid(),'run':RUN,'kind':'READY','ready_sha':hs,'handoff_id':list(hi)}),flush=True)
+        sys.stdin.buffer.read(1);raise Hold('MANAGER_PIPE_ENDED')
+    except Exception as e:failure=stage+':'+(str(e) if isinstance(e,(Hold,G.Hold)) else type(e).__name__)
+    finally:
+        try:
+            if worker is not None:
+                if worker.poll() is None:stop(worker)
+                for f in (worker.stdin,worker.stdout):
+                    if f is not None:f.close()
+            if job is not None:job.close()
+            if proc is not None:
+                if proc.poll() is None:proc.kill();proc.wait(timeout=8)
+                for f in (proc.stdin,proc.stdout):
+                    if f is not None:f.close()
+            if h is not None:n.close(h)
+        except Exception:cleanup='EXACT_WRITER_OR_HANDLE_STOP_HOLD'
+        finally:
+            try:pins.close_all()
+            except Exception:cleanup=cleanup or 'PINS_CLOSE_HOLD'
+    print(json.dumps({'role':'manager','pid':os.getpid(),'run':RUN,'kind':'HOLD','code':str(failure or cleanup or 'MANAGER_UNEXPECTED_END')[:120]}),flush=True)
+    return 3
 
 class DeadRoles:
     # Only query/synchronize rights for the exact writer; manager's Popen
@@ -319,28 +440,36 @@ def verify_held(pins,held):
 
 
 def run():
-    permit();c=control();need(not os.path.lexists(c),'EXISTING_CONTROL_NO_REPLAY');proc=roles=pins=None;checks={};failure=cleanup=None;facts=retirement=None;attempt={'detach_attempted':False};stage='manager_spawn'
+    permit();c=control();need(not os.path.lexists(c),'EXISTING_CONTROL_NO_REPLAY');proc=roles=pins=child=first=None;checks={};failure=cleanup=None;facts=None;child_exit=None;started=time.monotonic();stage='manager_spawn'
     try:
         k=process_api();proc=spawn('manager');mid=process_identity(k,P(int(proc._handle)));need(mid['pid']==proc.pid,'MANAGER_PID')
-        stage='handoff';frame=ready_pipe(proc,85,'manager');payload,hs=read_record(c/'FRESH_HANDOFF.json');need(frame['ready_sha']==hs,'HANDOFF_SHA');validate_handoff(payload,mid);need(frame['handoff_id'] not in payload['file_ids'].values(),'HANDOFF_FILE_ALIAS')
+        stage='handoff';frame=ready_pipe(proc,85,'manager');payload,hs=read_record(c/'FRESH_HANDOFF.json');need(frame['ready_sha']==hs,'HANDOFF_SHA');validate_shared_handoff(payload,mid);need(frame['handoff_id'] not in [*payload['file_ids'].values(),payload['job_offer_id'],payload['marker_id']],'HANDOFF_FILE_ALIAS')
         # Before killing manager the witness has only the manager and writer
         # process handles. Receipt reads are closed; it never opens a pin/VHD.
-        roles=DeadRoles(k,proc,mid,payload['writer']);checks['handoff_and_writer_stop_bound']=True
+        roles=DeadRoles(k,proc,mid,payload['writer']);first=P(k.OpenProcess(0x00101000,False,payload['job_worker']['pid']));need(first.value not in (None,0,P(-1).value),'FIRST_OWNER_QUERY')
+        need(process_identity(k,first)==payload['job_worker'] and k.WaitForSingleObject(first,0)==0,'FIRST_OWNER_STOP');code=D();need(k.GetExitCodeProcess(first,C.byref(code)) and code.value==1,'FIRST_OWNER_EXIT')
+        child=ChildWitness(c,payload['active']);need(child.live() and proc.poll() is None,'CHILD_LIVE_AFTER_FIRST_OWNER_LOSS');checks['first_owner_stopped_child_live']=True
         stage='manager_loss';stop(proc);roles.poll();checks['all_storage_managers_signaled']=True
+        stage='child_signal';child_exit=child.stopped();need(time.monotonic()-started<110,'CHILD_SIGNAL_TIME_BOUND');need(child_exit!=ACTIVE_EXIT,'CHILD_NATURAL_EXIT');checks['same_child_signaled_after_last_owner_loss']=True
         stage='fresh_reopen';n=Native();pins=J.RetirePins(n);claim,cs,backing,_=read_claim(c,expected_parent=mid['pid']);root=backing.parent
         intent,isz=read_record(c/'INIT_INTENT.json');returned,rsha=read_record(c/'INIT_RETURNED.json');need(payload['receipt_hashes']=={'CLAIM.json':cs,'INIT_INTENT.json':isz,'INIT_RETURNED.json':rsha},'PRELOSS_HASHES_CHANGED');verify_returned(claim,cs,intent,isz,returned,roles.pid)
         need(claim['root_id']==payload['file_ids']['root'] and claim['file_id']==payload['file_ids']['backing'],'PRELOSS_CLAIM_FILE_IDS')
-        paths={'control':(c,True),'root':(root,True),'backing':(backing,False),**{name:(c/name,False) for name in payload['receipt_hashes']},'FRESH_HANDOFF.json':(c/'FRESH_HANDOFF.json',False)}
-        held=fresh_custody(pins,paths,{**payload['file_ids'],'FRESH_HANDOFF.json':frame['handoff_id']});_,rh,rid,_=held['root'];_,fh,fid,_=held['backing']
+        paths={'control':(c,True),'root':(root,True),'backing':(backing,False),**{name:(c/name,False) for name in payload['receipt_hashes']},'FRESH_HANDOFF.json':(c/'FRESH_HANDOFF.json',False),'ACTIVE_JOB_OFFER.json':(c/'ACTIVE_JOB_OFFER.json',False),ACTIVE_MARKER:(c/ACTIVE_MARKER,False)}
+        held=fresh_custody(pins,paths,{**payload['file_ids'],'FRESH_HANDOFF.json':frame['handoff_id'],'ACTIVE_JOB_OFFER.json':payload['job_offer_id'],ACTIVE_MARKER:payload['marker_id']});_,rh,rid,_=held['root'];_,fh,fid,_=held['backing']
         def receipts(extra=frozenset()):
             roles.poll();verify_held(pins,held)
             need(read_record(c/'FRESH_HANDOFF.json')==(payload,hs) and read_record(c/'CLAIM.json')==(claim,cs) and read_record(c/'INIT_INTENT.json')==(intent,isz) and read_record(c/'INIT_RETURNED.json')==(returned,rsha),'FRESH_RECEIPTS_CHANGED')
-            need(set(x.name for x in c.iterdir())=={'CLAIM.json','INIT_INTENT.json','INIT_RETURNED.json','FRESH_HANDOFF.json',root.name}|set(extra),'FRESH_UNEXPECTED_STAGE')
+            offer,digest=read_record(c/'ACTIVE_JOB_OFFER.json');validate_offer(offer,payload['job_worker']);need(digest==payload['job_offer_sha256'] and offer['active']==payload['active'],'FRESH_OFFER_CHANGED');need(marker_check(c,payload['active']['nonce'],payload['active']['identity']['pid'])==payload['active']['marker_sha256'],'FRESH_CHILD_MARKER_CHANGED');need(set(x.name for x in c.iterdir())=={'CLAIM.json','INIT_INTENT.json','INIT_RETURNED.json','FRESH_HANDOFF.json','ACTIVE_JOB_OFFER.json',ACTIVE_MARKER,root.name}|set(extra),'FRESH_UNEXPECTED_STAGE')
         receipts();checks['fresh_file_custody_and_receipts_bound']=True
-        stage='readback';facts,snapshot,ids=observe_unconfirmed(n,pins,claim,intent,backing,rh,rid,fh,fid);receipts();checks['independent_unconfirmed_state_observed']=True
-        stage='abort_retirement';retirement=retire_blank_owned(n,pins,claim,intent,backing,rh,rid,fh,fid,roles,receipts,snapshot,ids,attempt);checks['exact_detach_baseline_restored']=True
+        stage='readback';facts,snapshot,ids=observe_unconfirmed(n,pins,claim,intent,backing,rh,rid,fh,fid);receipts();need(facts['observed_snapshot_sha256']==payload['preloss_snapshot_sha256'] and [str(x) for x in ids]==payload['preloss_ids'],'POSTLOSS_MAPPING_CHANGED');checks['independent_unconfirmed_state_observed']=True
     except Exception as e:failure=stage+':'+(str(e) if isinstance(e,(Hold,G.Hold)) else type(e).__name__)
     finally:
+        if child is not None:
+            try:child.close()
+            except Exception:cleanup='CHILD_QUERY_CLOSE_HOLD'
+        if first is not None and first.value:
+            try:need(k.CloseHandle(first),'FIRST_OWNER_QUERY_CLOSE')
+            except Exception:cleanup=cleanup or 'FIRST_OWNER_QUERY_CLOSE_HOLD'
         if pins is not None:
             try:pins.close_all()
             except Exception:cleanup='FRESH_PINS_CLOSE_HOLD'
@@ -357,16 +486,17 @@ def run():
                 for f in (proc.stdin,proc.stdout):
                     if f is not None and not f.closed:f.close()
             except Exception:cleanup=cleanup or 'MANAGER_EXIT_UNCONFIRMED_RETAIN'
-    ok=failure is None and cleanup is None and set(checks)=={'handoff_and_writer_stop_bound','all_storage_managers_signaled','fresh_file_custody_and_receipts_bound','independent_unconfirmed_state_observed','exact_detach_baseline_restored'} and all(checks.values())
-    return dict(status='PASS' if ok else 'HOLD',classification='HOSTED_FRESH_OBSERVER_PREPUBLICATION_RETIRE_ONLY',run=RUN,checks=checks,observation=facts,retirement=retirement,failure=failure,cleanup_failure=cleanup,backing_may_remain=True,recovery_authorized=False,automatic_replay=False,detach_attempted=attempt['detach_attempted'],delete_attempted=False,partition_format_assign_attempted=False,all_storage_manager_handle_loss_observed=checks.get('all_storage_managers_signaled',False),active_child_loss_proven=False,inflight_interruption_proven=False,reboot_recovery_proven=False,core_changed=False,native_pc_proven=False)
+    ok=failure is None and cleanup is None and set(checks)=={'first_owner_stopped_child_live','all_storage_managers_signaled','same_child_signaled_after_last_owner_loss','fresh_file_custody_and_receipts_bound','independent_unconfirmed_state_observed'} and all(checks.values())
+    return dict(status='PASS' if ok else 'HOLD',classification='HOSTED_SHARED_JOB_AND_VHD_RETENTION_OBSERVATION_ONLY',run=RUN,checks=checks,observation=facts,child_exit_code=child_exit,failure=failure,cleanup_failure=cleanup,backing_may_remain=True,recovery_authorized=False,automatic_replay=False,detach_attempted=False,delete_attempted=False,partition_format_assign_attempted=False,active_disk_io_proven=False,termination_causality_proven=False,continuous_attachment_observed=False,inflight_interruption_proven=False,reboot_recovery_proven=False,core_changed=False,native_pc_proven=False)
 
 if __name__=='__main__':
     try:
         if sys.argv[1:]==['--writer']:sys.exit(writer())
+        if sys.argv[1:]==['--jobworker']:sys.exit(jobworker())
         if sys.argv[1:]==['--manager']:sys.exit(manager())
         need(not sys.argv[1:],'ARGUMENTS_FORBIDDEN');r=run();print('PROBE_RESULT '+json.dumps(r,sort_keys=True),flush=True);sys.exit(0 if r['status']=='PASS' else 3)
     except Exception as e:
         code=str(e) if isinstance(e,(Hold,G.Hold)) and str(e).isascii() and str(e).replace('_','').isalnum() else type(e).__name__
-        if sys.argv[1:] in (['--manager'],['--writer']):print(json.dumps({'role':sys.argv[1][2:],'pid':os.getpid(),'run':RUN,'kind':'HOLD','code':'entry_'+code[:100]}),flush=True)
+        if sys.argv[1:] in (['--manager'],['--writer'],['--jobworker']):print(json.dumps({'role':sys.argv[1][2:],'pid':os.getpid(),'run':RUN,'kind':'HOLD','code':'entry_'+code[:100]}),flush=True)
         else:print('PROBE_RESULT '+json.dumps({'status':'HOLD','failure':code,'run':RUN},sort_keys=True),flush=True)
         sys.exit(3)
