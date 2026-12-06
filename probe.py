@@ -36,8 +36,8 @@ exec(compile(_source, _module.__file__, "exec"), _module.__dict__)
 """Source-only hosted writable + permanent lifetime experiment, NOT AUTHORIZED.
 Fresh 128MiB VHDX only; no Git, AppContainer, WFP, local PC or Core operations.
 Previous read-only retention and writable nonpermanent trials are not replayed.
-The last management supervisor is killed only after both synthetic roles stop.
-External witness queries only after that death. Always retain backing for disposable runner teardown; no detach/delete or recovery authority.
+The previous writer and consumer finish first; a NEW fixed idle child is active in an unnamed kill-on-close Job at the last owner loss.
+External witness holds only the exact child process query/wait handle, no Job or disk handle before owner death. Always retain backing for disposable runner teardown; no detach/delete or recovery authority.
 """
 import ctypes as C
 import hashlib,json,os,pathlib,queue,subprocess,sys,threading,time,uuid
@@ -46,7 +46,7 @@ import volume_guard as G
 import recovery_gate as R
 from virtdisk_backend import P,D,Open,Attach,StorageType,GUID,MICROSOFT,Hold,need,canonical_backing,physical_number
 APPROVED=True
-RUN='R03_VHD_LAST_MANAGEMENT_LOSS_RETENTION_20261206_1'
+RUN='R03_VHD_ACTIVE_CHILD_LAST_OWNER_LOSS_20261206_1'
 class Native(J.WriteNative):
     def __init__(self):
         super().__init__();self._detach=self.v.DetachVirtualDisk
@@ -216,8 +216,115 @@ def ready_pipe(proc,role,timeout):
 def stop(proc):
     need(proc is not None and proc.poll() is None,'ROLE_NOT_LIVE_BEFORE_STOP');proc.kill();proc.wait(timeout=8);need(proc.returncode==1,'ROLE_STOP_UNCONFIRMED')
 
+# Exact native ABI layouts reused from the local fixed launcher. No AppContainer,
+# token borrowing, inherited Job handle, child writes to volume, or OS policy change.
+import ctypes.wintypes as W
+B=C.c_int32; S=C.c_size_t; Q=C.c_int64
+class Basic(C.Structure):_fields_=[('a',Q),('b',Q),('flags',D),('min',S),('max',S),('active',D),('affinity',S),('priority',D),('scheduling',D)]
+class Extended(C.Structure):_fields_=[('basic',Basic),('io',C.c_uint64*6),('memory',S*4)]
+class Accounting(C.Structure):_fields_=[('times',Q*4),('faults',D),('total',D),('active',D),('terminated',D)]
+class Startup(C.Structure):_fields_=[('cb',D),('reserved',P),('desktop',P),('title',P),('x',D),('y',D),('xs',D),('ys',D),('xc',D),('yc',D),('fill',D),('flags',D),('show',C.c_uint16),('reserved2len',C.c_uint16),('reserved2',P),('stdin',P),('stdout',P),('stderr',P)]
+class StartupEx(C.Structure):_fields_=[('startup',Startup),('attrs',P)]
+class PI(C.Structure):_fields_=[('process',P),('thread',P),('pid',D),('tid',D)]
+
+ACTIVE_MARKER='ACTIVE_CHILD_READY.bin'
+ACTIVE_EXIT=73
+ACTIVE_SLEEP=120
+# Fixed synthetic process: exclusive marker in the new owned control directory,
+# then bounded sleep. It cannot run arbitrary commands or write the VHD.
+ACTIVE_CODE="import os,sys,time\np=sys.argv[1]; pending=p+'.pending'; nonce=sys.argv[2]\nif os.path.lexists(p): raise FileExistsError(p)\ndata=(nonce+':'+str(os.getpid())+'\\n').encode('ascii')\nwith open(pending,'xb') as f:\n    if f.write(data)!=len(data): raise OSError('short marker write')\n    f.flush(); os.fsync(f.fileno())\n# Windows rename refuses an existing destination. Only publish the completed marker.\nif os.path.lexists(p): raise FileExistsError(p)\nos.rename(pending,p)\ntime.sleep(120); sys.exit(73)\n"
+
+def native_api(k,name,args,rest=B):
+    f=getattr(k,name);f.argtypes=args;f.restype=rest;return f
+
+def native_checked(ok,label):
+    need(ok,label+'_WIN32_'+str(C.get_last_error()))
+
+def process_facts(k,h):
+    pid=native_api(k,'GetProcessId',[P],D)(h)
+    t=[W.FILETIME() for _ in range(4)]
+    native_checked(native_api(k,'GetProcessTimes',[P,*([C.POINTER(W.FILETIME)]*4)])(h,*[C.byref(x) for x in t]),'ACTIVE_PROCESS_TIMES')
+    creation=(int(t[0].dwHighDateTime)<<32)|int(t[0].dwLowDateTime)
+    need(pid>0 and creation>0,'ACTIVE_PROCESS_IDENTITY')
+    return {'pid':int(pid),'creation_filetime':creation}
+
+def marker_bytes(nonce,pid):
+    return (nonce+':'+str(pid)+'\n').encode('ascii')
+
+def marker_check(c,nonce,pid):
+    p=c/ACTIVE_MARKER;need(not os.path.lexists(str(p)+'.pending'),'ACTIVE_MARKER_NOT_PUBLISHED');st=J.plain(p,False);expected=marker_bytes(nonce,pid)
+    need(st.st_nlink==1 and st.st_size==len(expected) and p.read_bytes()==expected,'ACTIVE_CHILD_MARKER')
+    return sha(expected)
+
+class ActiveJob:
+    def __init__(self,c):
+        permit();need(C.sizeof(P)==8 and [C.sizeof(t) for t in (Basic,Extended,Accounting,Startup,StartupEx,PI)]==[64,144,48,104,112,24],'ACTIVE_JOB_ABI')
+        self.c=c;self.k=C.WinDLL('kernel32.dll',winmode=0x800,use_last_error=True);self.job=P();self.pi=PI();self.identity=None
+        self.wait=native_api(self.k,'WaitForSingleObject',[P,D],D);self.close=native_api(self.k,'CloseHandle',[P]);self.query=native_api(self.k,'QueryInformationJobObject',[P,C.c_int,P,D,P])
+    def active(self):
+        state=Accounting();native_checked(self.query(self.job,1,C.byref(state),C.sizeof(state),None),'ACTIVE_ACCOUNTING')
+        limits=Extended();native_checked(self.query(self.job,9,C.byref(limits),C.sizeof(limits),None),'ACTIVE_LIMITS')
+        member=B();native_checked(native_api(self.k,'IsProcessInJob',[P,P,C.POINTER(B)])(self.pi.process,self.job,C.byref(member)),'ACTIVE_MEMBERSHIP')
+        need(limits.basic.flags==0x2000 and state.total==1 and state.active==1 and member.value==1 and self.wait(self.pi.process,0)==258 and process_facts(self.k,self.pi.process)==self.identity,'ACTIVE_JOB_STATE_CHANGED')
+        return True
+    def start(self):
+        # Created only once, unnamed, noninheritable. Child is assigned at
+        # process creation, not after resuming. No Job handle escapes manager.
+        need(not self.job.value and not self.pi.process,'ACTIVE_JOB_NO_REPLAY');need(not os.path.lexists(self.c/ACTIVE_MARKER) and not os.path.lexists(str(self.c/ACTIVE_MARKER)+'.pending'),'ACTIVE_MARKER_EXISTS')
+        self.job=P(native_api(self.k,'CreateJobObjectW',[P,C.c_wchar_p],P)(None,None));need(self.job.value not in (None,0,P(-1).value),'ACTIVE_JOB_CREATE')
+        flags=D();native_checked(native_api(self.k,'GetHandleInformation',[P,C.POINTER(D)])(self.job,C.byref(flags)),'ACTIVE_JOB_HANDLE_FLAGS');need(flags.value&1==0,'ACTIVE_JOB_INHERITABLE')
+        limits=Extended();limits.basic.flags=0x2000
+        native_checked(native_api(self.k,'SetInformationJobObject',[P,C.c_int,P,D])(self.job,9,C.byref(limits),C.sizeof(limits)),'ACTIVE_JOB_LIMIT')
+        init=native_api(self.k,'InitializeProcThreadAttributeList',[P,D,D,C.POINTER(S)]);update=native_api(self.k,'UpdateProcThreadAttribute',[P,D,S,P,S,P,P]);delete=native_api(self.k,'DeleteProcThreadAttributeList',[P],None)
+        size=S();init(None,1,0,C.byref(size));need(0<size.value<65536,'ACTIVE_ATTR_SIZE');attrs=C.create_string_buffer(size.value);native_checked(init(attrs,1,0,C.byref(size)),'ACTIVE_ATTR_INIT')
+        nonce=uuid.uuid4().hex
+        try:
+            jobs=(P*1)(self.job.value);native_checked(update(attrs,0,0x0002000d,C.byref(jobs),C.sizeof(jobs),None,None),'ACTIVE_JOB_LIST')
+            si=StartupEx();si.startup.cb=C.sizeof(si);si.attrs=C.cast(attrs,P)
+            cmd=C.create_unicode_buffer(subprocess.list2cmdline([sys.executable,'-I','-B','-S','-c',ACTIVE_CODE,str(self.c/ACTIVE_MARKER),nonce]))
+            system=os.environ['SystemRoot'];env=C.create_unicode_buffer('\0'.join(k+'='+v for k,v in sorted({'SystemRoot':system,'WINDIR':system,'PATH':system+'\\System32','TEMP':str(self.c),'TMP':str(self.c)}.items(),key=lambda x:x[0].upper()))+'\0\0')
+            native_checked(native_api(self.k,'CreateProcessW',[C.c_wchar_p,C.c_wchar_p,P,P,B,D,P,C.c_wchar_p,C.POINTER(StartupEx),C.POINTER(PI)])(sys.executable,cmd,None,None,False,0x00080000|0x400|4|0x08000000,env,str(self.c),C.byref(si),C.byref(self.pi)),'ACTIVE_CREATE_SUSPENDED')
+            self.identity=process_facts(self.k,self.pi.process);need(self.identity['pid']==self.pi.pid,'ACTIVE_PID');self.active()
+            need(native_api(self.k,'ResumeThread',[P],D)(self.pi.thread)==1,'ACTIVE_RESUME_COUNT')
+        finally:delete(attrs)
+        deadline=time.monotonic()+8
+        while not os.path.lexists(self.c/ACTIVE_MARKER):
+            need(self.wait(self.pi.process,0)==258 and time.monotonic()<deadline,'ACTIVE_READY_TIMEOUT');time.sleep(.03)
+        # A published marker must be complete; never retry an invalid receipt.
+        digest=marker_check(self.c,nonce,self.pi.pid)
+        self.active();return dict(identity=self.identity,nonce=nonce,marker_sha256=digest,kill_on_close=True,creation_time_job=True,no_inherited_handles=True,active_at_handoff=True)
+    def close_on_hold(self):
+        # Manager failure before deliberate loss: stop only the owned job and
+        # exact created process if necessary; never detach or delete storage.
+        if self.job.value:
+            native_checked(self.close(self.job),'ACTIVE_JOB_CLOSE');self.job=P()
+        if self.pi.process:
+            if self.wait(self.pi.process,5000)!=0:
+                native_checked(native_api(self.k,'TerminateProcess',[P,D])(self.pi.process,1),'ACTIVE_EXACT_CHILD_STOP')
+                need(self.wait(self.pi.process,5000)==0,'ACTIVE_EXACT_CHILD_WAIT')
+            native_checked(self.close(self.pi.process),'ACTIVE_PROCESS_CLOSE');self.pi.process=None
+        if self.pi.thread:native_checked(self.close(self.pi.thread),'ACTIVE_THREAD_CLOSE');self.pi.thread=None
+
+class ChildWitness:
+    # No Job handle and no disk handle. Query/synchronization rights only.
+    def __init__(self,c,active):
+        self.k=C.WinDLL('kernel32.dll',winmode=0x800,use_last_error=True);self.h=P();self.active=active;self.c=c
+        self.wait=native_api(self.k,'WaitForSingleObject',[P,D],D);self.close_handle=native_api(self.k,'CloseHandle',[P]);self.code=native_api(self.k,'GetExitCodeProcess',[P,C.POINTER(D)])
+        try:
+            self.h=P(native_api(self.k,'OpenProcess',[D,B,D],P)(0x00101000,False,active['identity']['pid']));need(self.h.value not in (None,0,P(-1).value),'WITNESS_CHILD_OPEN');self.live()
+        except BaseException:self.close();raise
+    def live(self):
+        need(process_facts(self.k,self.h)==self.active['identity'] and self.wait(self.h,0)==258,'WITNESS_CHILD_NOT_LIVE')
+        value=D();native_checked(self.code(self.h,C.byref(value)),'WITNESS_CHILD_CODE');need(value.value==259,'WITNESS_CHILD_EXITED')
+        need(marker_check(self.c,self.active['nonce'],self.active['identity']['pid'])==self.active['marker_sha256'],'WITNESS_MARKER_CHANGED');return True
+    def stopped(self):
+        need(self.wait(self.h,8000)==0 and process_facts(self.k,self.h)==self.active['identity'],'WITNESS_CHILD_STOP_UNCONFIRMED')
+        value=D();native_checked(self.code(self.h,C.byref(value)),'WITNESS_CHILD_EXIT_CODE');need(value.value not in (ACTIVE_EXIT,259,0),'WITNESS_NATURAL_OR_UNKNOWN_EXIT');return value.value
+    def close(self):
+        if self.h.value:native_checked(self.close_handle(self.h),'WITNESS_CLOSE');self.h=P()
+
 def management_run():
-    permit();c=control();n=Native();pins=J.RetirePins(n);h=writer_proc=consumer_proc=None
+    permit();c=control();n=Native();pins=J.RetirePins(n);h=writer_proc=consumer_proc=active_job=None
     checks={};failure=cleanup=None;stage='preflight';root=backing=None;gate=None
     try:
         _,base=J.invoke('observe');need(not base['images'] and not base['target_volumes'] and bool(base['disks']),'BASELINE_SCHEMA')
@@ -243,17 +350,16 @@ def management_run():
         gate.step('writer_stopped',binding,writer_handle_signaled=writer_proc.poll()==1,consumer_handle_live=consumer_proc.poll() is None,attached_exact=True);checks['retained_after_writer_death']=True
         stage='consumer_death';stop(consumer_proc);bound()
         gate.step('consumer_stopped',binding,writer_handle_signaled=writer_proc.poll()==1,consumer_handle_signaled=consumer_proc.poll()==1,attached_exact=True,no_mutation_inflight=True);checks['retained_after_both_roles_stopped']=True
-        # The NEW condition: all synthetic roles have stopped, but the last
-        # supervisor still owns custody pins. The outer witness owns no volume
-        # or role handle. Publish once, then block until exact process death.
-        stage='last_management_ready';bound()
+        # New distinct boundary: the previously verified storage roles stop; a fixed idle child remains active in a Job.
+        stage='active_child';active_job=ActiveJob(c);active=active_job.start();bound();active_job.active()
+        stage='last_management_ready'
         loss={'run':RUN,'management_pid':os.getpid(),'source':file_sha(),
               'claim_sha':claim_sha,'ready_sha':ready_sha,'control_id':list(cid),
               'claim_id':list(ci),'ready_id':list(ri),
               'writer_pid':writer_proc.pid,'consumer_pid':consumer_proc.pid,
               'writer_exit':writer_proc.returncode,'consumer_exit':consumer_proc.returncode,
-              'prior_synthetic_roles_stopped':True,'recovery_authorized':False}
-        digest=write_once(c/'LOSS_BOUND.json',loss)
+              'prior_synthetic_roles_stopped':True,'recovery_authorized':False,'active_child':active}
+        digest=write_once(c/'LOSS_BOUND.json',loss);active_job.active()
         print(json.dumps({'role':'management','pid':os.getpid(),'ready_sha':digest}),flush=True)
         sys.stdin.buffer.read(1)
         raise Hold('MANAGEMENT_PIPE_ENDED_WITHOUT_FAULT_INJECTION')
@@ -262,6 +368,9 @@ def management_run():
         # Ambiguous failure is not a second recovery authorization. On hosted
         # failure, stop only exact known processes and retain permanent backing
         # and journal for disposable runner teardown. Never detach by guess.
+        if active_job is not None:
+            try:active_job.close_on_hold()
+            except Exception:cleanup='ACTIVE_JOB_CLEANUP_HOLD'
         for proc in (consumer_proc,writer_proc):
             if proc is not None:
                 try:
@@ -278,7 +387,7 @@ def management_run():
 
 
 def validate_loss(loss, pid, expected_source):
-    keys={'run','management_pid','source','claim_sha','ready_sha','control_id','claim_id','ready_id','writer_pid','consumer_pid','writer_exit','consumer_exit','prior_synthetic_roles_stopped','recovery_authorized'}
+    keys={'run','management_pid','source','claim_sha','ready_sha','control_id','claim_id','ready_id','writer_pid','consumer_pid','writer_exit','consumer_exit','prior_synthetic_roles_stopped','recovery_authorized','active_child'}
     need(type(loss) is dict and set(loss)==keys,'LOSS_SCHEMA')
     need(loss['run']==RUN and loss['source']==expected_source and type(loss['management_pid']) is int and loss['management_pid']==pid,'LOSS_BINDING')
     need(all(type(loss[k]) is int and loss[k]>0 for k in ('writer_pid','consumer_pid')) and len({pid,loss['writer_pid'],loss['consumer_pid']})==3,'ROLE_IDENTITY')
@@ -287,6 +396,10 @@ def validate_loss(loss, pid, expected_source):
         v=loss[k];need(type(v) is str and len(v)==64 and all(ch in '0123456789abcdef' for ch in v),'LOSS_SHA')
     for k in ('control_id','claim_id','ready_id'):
         v=loss[k];need(type(v) is list and len(v)==3 and all(type(x) is int and 0<=x<=0xffffffff for x in v),'LOSS_FILE_ID')
+    active=loss['active_child'];need(type(active) is dict and set(active)=={'identity','nonce','marker_sha256','kill_on_close','creation_time_job','no_inherited_handles','active_at_handoff'},'ACTIVE_SCHEMA')
+    ident=active['identity'];need(type(ident) is dict and set(ident)=={'pid','creation_filetime'} and all(type(x) is int and x>0 for x in ident.values()) and ident['pid'] not in (pid,loss['writer_pid'],loss['consumer_pid']),'ACTIVE_ID')
+    need(type(active['nonce']) is str and len(active['nonce'])==32 and all(ch in '0123456789abcdef' for ch in active['nonce']),'ACTIVE_NONCE')
+    need(active['marker_sha256']==sha(marker_bytes(active['nonce'],ident['pid'])) and all(active[k] is True for k in ('kill_on_close','creation_time_job','no_inherited_handles','active_at_handoff')),'ACTIVE_EVIDENCE')
     return True
 
 
@@ -326,14 +439,19 @@ def observe_after_loss(c,loss,loss_sha):
 
 def run_loss():
     permit();c=control();need(not os.path.lexists(c),'EXISTING_CONTROL_NO_REPLAY')
-    proc=None;checks={};failure=cleanup=None;stage='spawn';dead=False
+    proc=witness=None;checks={};failure=cleanup=None;stage='spawn';dead=False;child_exit=None
     try:
         proc=spawn('management');stage='ready';digest=ready_pipe(proc,'management',155)
         loss,seen=read_record(c/'LOSS_BOUND.json');need(seen==digest,'LOSS_PIPE_SHA');validate_loss(loss,proc.pid,file_sha());checks['last_management_ready_bound']=True
-        stage='inject_last_management_loss';stop(proc);need(proc.poll()==1,'LAST_MANAGEMENT_DEATH_UNCONFIRMED');dead=True;checks['last_management_process_signaled']=True
+        stage='active_child_witness';witness=ChildWitness(c,loss['active_child']);need(witness.live() is True and proc.poll() is None,'ACTIVE_BEFORE_LOSS');checks['child_live_before_management_loss']=True
+        stage='inject_last_management_loss';started=time.monotonic();stop(proc);need(proc.poll()==1,'LAST_MANAGEMENT_DEATH_UNCONFIRMED');dead=True;checks['last_management_process_signaled']=True
+        stage='child_stop_after_loss';child_exit=witness.stopped();need(time.monotonic()-started<20,'ACTIVE_STOP_TIME_BOUND');checks['child_signaled_after_last_management_loss']=True
         stage='independent_post_loss_observe';need(observe_after_loss(c,loss,digest) is True,'POST_LOSS_OBSERVATION_FAILED');checks['retained_after_last_management_loss']=True
     except Exception as e:failure=stage+':'+(str(e) if isinstance(e,(Hold,G.Hold,R.Hold)) else type(e).__name__)
     finally:
+        if witness is not None:
+            try:witness.close()
+            except Exception:cleanup='CHILD_WITNESS_CLOSE_HOLD'
         if proc is not None:
             try:
                 # On ambiguity stop only the exact management process. No
@@ -341,9 +459,9 @@ def run_loss():
                 if proc.poll() is None:proc.kill();proc.wait(timeout=8)
                 for f in (proc.stdin,proc.stdout):
                     if f is not None:f.close()
-            except Exception:cleanup='MANAGEMENT_STOP_OR_PIPE_HOLD'
-    ok=failure is None and cleanup is None and dead and all(checks.get(k) is True for k in ('last_management_ready_bound','last_management_process_signaled','retained_after_last_management_loss'))
-    return dict(status='PASS' if ok else 'HOLD',classification='HOSTED_LAST_MANAGEMENT_LOSS_RETENTION_ONLY_NOT_RECOVERY',checks=checks,failure=failure,cleanup_failure=cleanup,backing_may_remain=True,automatic_recovery_authorized=False,detach_attempted=False,delete_attempted=False,core_changed=False,appcontainer_started=False,git_started=False,native_pc_proven=False,active_child_loss_proven=False,reboot_recovery_proven=False,storage_interruption_recovery_proven=False,run=RUN)
+            except Exception:cleanup=cleanup or 'MANAGEMENT_STOP_OR_PIPE_HOLD'
+    ok=failure is None and cleanup is None and dead and all(checks.get(k) is True for k in ('last_management_ready_bound','child_live_before_management_loss','last_management_process_signaled','child_signaled_after_last_management_loss','retained_after_last_management_loss'))
+    return dict(status='PASS' if ok else 'HOLD',classification='HOSTED_ACTIVE_CHILD_JOB_CLOSE_AND_VOLUME_RETENTION_ONLY_NOT_RECOVERY',checks=checks,failure=failure,cleanup_failure=cleanup,backing_may_remain=True,automatic_recovery_authorized=False,detach_attempted=False,delete_attempted=False,core_changed=False,appcontainer_started=False,git_started=False,native_pc_proven=False,active_child_loss_proven=ok,child_exit_code=child_exit,continuous_attachment_observed=False,reboot_recovery_proven=False,storage_interruption_recovery_proven=False,run=RUN)
 
 if __name__=='__main__':
     try:
