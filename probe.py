@@ -1,5 +1,5 @@
-"""Fixed source-only hosted dual-ID writable VHD repair. Do not run on a personal PC.
-The module sources below are fixed build inputs, not external runtime inputs.
+"""Hosted synthetic read-only VHD lifetime candidate; NOT AUTHORIZED.
+Embedded exact reviewed modules; no external source or local PC use.
 """
 import sys, types, hashlib
 _source = '"""R03 source-only native VHDX adapter. No CLI, no permission/format operations.\nWindows 64-bit, freshly owned backing only. Requires a separate approved supervisor.\nThe adapter is deliberately limited to a read-only attachment capability experiment.\nIt never takes a physical device path as an operation target.\n"""\nimport ctypes as C\nimport os, re, uuid\nfrom pathlib import PureWindowsPath\nfrom dataclasses import dataclass\n\nD=C.c_uint32; Q=C.c_uint64; P=C.c_void_p; W=C.c_wchar_p\nSIZE=128*1024*1024\nMICROSOFT=uuid.UUID(\'ec984aec-a0f9-47e9-901f-71415a66345b\')\nclass Hold(RuntimeError): pass\n\ndef need(v,s):\n    if not v: raise Hold(s)\n\nclass GUID(C.Structure):\n    _fields_=[(\'a\',D),(\'b\',C.c_uint16),(\'c\',C.c_uint16),(\'d\',C.c_ubyte*8)]\n    @classmethod\n    def of(cls,u):return cls.from_buffer_copy(u.bytes_le)\n    def value(self):return uuid.UUID(bytes_le=bytes(self))\nclass StorageType(C.Structure):\n    _fields_=[(\'device\',D),(\'vendor\',GUID)]\nclass CreateV2(C.Structure):\n    _fields_=[(\'identifier\',GUID),(\'size\',Q),(\'block\',D),(\'sector\',D),(\'physical_sector\',D),(\'parent\',W),(\'source\',W),(\'open_flags\',D),(\'parent_type\',StorageType),(\'source_type\',StorageType),(\'resiliency\',GUID)]\nclass Create(C.Structure):\n    _fields_=[(\'version\',D),(\'v2\',CreateV2)]\nclass OpenV2(C.Structure):\n    _fields_=[(\'info_only\',D),(\'readonly\',D),(\'resiliency\',GUID)]\nclass Open(C.Structure):\n    _fields_=[(\'version\',D),(\'v2\',OpenV2)]\nclass Attach(C.Structure):\n    _fields_=[(\'version\',D),(\'reserved\',D)]\nclass InfoSize(C.Structure):\n    _fields_=[(\'virtual\',Q),(\'physical\',Q),(\'block\',D),(\'sector\',D)]\nclass InfoUnion(C.Union):\n    _fields_=[(\'size\',InfoSize),(\'identifier\',GUID),(\'storage\',StorageType),(\'scalar\',D)]\nclass Info(C.Structure):\n    _fields_=[(\'version\',D),(\'data\',InfoUnion)]\n\ndef abi():\n    need(C.sizeof(P)==8 and C.sizeof(GUID)==16 and C.sizeof(StorageType)==20,\'ABI_BASE\')\n    need((Create.v2.offset,CreateV2.size.offset,CreateV2.parent.offset,CreateV2.source.offset,CreateV2.open_flags.offset,CreateV2.parent_type.offset,CreateV2.source_type.offset,CreateV2.resiliency.offset)==(8,16,40,48,56,60,80,100),\'ABI_CREATE_V2\')\n    need(C.sizeof(Create)==128 and C.sizeof(Open)==28 and C.sizeof(Attach)==8 and Info.data.offset==8 and C.sizeof(Info)==32,\'ABI_PARAMS\')\n\ndef params(identifier):\n    need(isinstance(identifier,uuid.UUID) and identifier.version==4,\'IDENTIFIER_NOT_UUID4\')\n    st=StorageType(3,GUID.of(MICROSOFT))\n    p=Create();p.version=2;p.v2.identifier=GUID.of(identifier);p.v2.size=SIZE;p.v2.sector=512;p.v2.physical_sector=4096\n    # Dynamic, empty, no parent/source, no flags, no provider-specific flags.\n    return st,p\n\ndef canonical_backing(s):\n    need(isinstance(s,str) and \'\\x00\' not in s and s==s.strip(),\'PATH_INVALID\')\n    p=PureWindowsPath(s)\n    need(p.is_absolute() and re.fullmatch(r\'[A-Za-z]:\',p.drive) is not None and str(p)==s,\'PATH_NOT_CANONICAL\')\n    need(len(p.parts)>=3 and all(x not in (\'.\',\'..\') and \':\' not in x and not x.endswith((\' \',\'.\')) for x in p.parts[1:]),\'PATH_COMPONENT\')\n    need(p.name==\'empty.vhdx\' and re.fullmatch(r\'synthetic-vhd-[0-9a-f]{32}\',p.parent.name) is not None,\'NOT_OWNED_NAME\')\n    return str(p)\n\ndef physical_number(s):\n    m=re.fullmatch(r\'\\\\\\\\\\.\\\\PhysicalDrive(0|[1-9][0-9]{0,8})\',s,re.I) if isinstance(s,str) else None\n    need(m is not None,\'PHYSICAL_PATH_INVALID\');return int(m.group(1))\n\n@dataclass(frozen=True)\nclass Mapping:\n    path:str; device:str; number:int; size:int; bus:str; style:str\n    attached:bool; readonly:bool; boot:bool; system:bool\n    forward_path:str; reverse_path:str; forward_device:str; reverse_device:str\n    baseline_unchanged:bool; disk_numbers:tuple; letters_unchanged:bool\n\ndef validate_mapping(m,*,backing,physical,baseline):\n    expected=canonical_backing(backing).casefold();n=physical_number(physical)\n    need(m.attached is True and m.readonly is True and m.boot is False and m.system is False,\'TARGET_NOT_READONLY_OWNED\')\n    need(m.size==SIZE and m.bus==\'File Backed Virtual\' and m.style==\'RAW\',\'TARGET_SHAPE\')\n    need(all(canonical_backing(x).casefold()==expected for x in (m.path,m.forward_path,m.reverse_path)),\'IMAGE_MAPPING_MISMATCH\')\n    need(all(physical_number(x)==n for x in (m.device,m.forward_device,m.reverse_device)) and m.number==n,\'DEVICE_MAPPING_MISMATCH\')\n    need(len(set(baseline))==len(baseline) and n not in baseline and len(m.disk_numbers)==len(baseline)+1 and set(m.disk_numbers)==set(baseline)|{n},\'DISK_SET_MISMATCH\')\n    need(m.baseline_unchanged is True and m.letters_unchanged is True,\'BASELINE_CHANGED\')\n    return n\n\nclass Native:\n    """Low-level functions only; no writable attach or generic disk mutation.\n    Caller must hold a private exclusive fresh directory, pin backing identity,\n    observe exact Storage mapping, and retain all evidence on failure.\n    """\n    def __init__(self):\n        abi();need(os.name==\'nt\',\'WINDOWS_REQUIRED\')\n        self.k=C.WinDLL(\'kernel32.dll\',winmode=0x800,use_last_error=True)\n        self.v=C.WinDLL(\'virtdisk.dll\',winmode=0x800,use_last_error=True)\n        def bind(d,n,args,rest=D):\n            f=getattr(d,n);f.argtypes=args;f.restype=rest;return f\n        self._create=bind(self.v,\'CreateVirtualDisk\',[C.POINTER(StorageType),W,D,P,D,D,C.POINTER(Create),P,C.POINTER(P)])\n        self._open=bind(self.v,\'OpenVirtualDisk\',[C.POINTER(StorageType),W,D,D,C.POINTER(Open),C.POINTER(P)])\n        self._attach=bind(self.v,\'AttachVirtualDisk\',[P,P,D,D,C.POINTER(Attach),P])\n        self._physical=bind(self.v,\'GetVirtualDiskPhysicalPath\',[P,C.POINTER(D),W])\n        self._info=bind(self.v,\'GetVirtualDiskInformation\',[P,C.POINTER(D),C.POINTER(Info),C.POINTER(D)])\n        self._close=bind(self.k,\'CloseHandle\',[P],C.c_int32)\n    @staticmethod\n    def status(code,label):need(code==0,f\'{label}_{code}\')\n    @staticmethod\n    def valid_handle(h):need(h.value not in (None,0,P(-1).value),\'INVALID_HANDLE\');return h\n    def create_empty(self,backing,identifier):\n        backing=canonical_backing(backing);need(not os.path.lexists(backing),\'BACKING_EXISTS\')\n        st,p=params(identifier);h=P()\n        self.status(self._create(C.byref(st),backing,0,None,0,0,C.byref(p),None,C.byref(h)),\'CREATE\')\n        return self.valid_handle(h)\n    def open_readonly(self,backing):\n        st=StorageType(3,GUID.of(MICROSOFT));p=Open();p.version=2;p.v2.readonly=1;h=P()\n        self.status(self._open(C.byref(st),canonical_backing(backing),0,0,C.byref(p),C.byref(h)),\'OPEN_READONLY\')\n        return self.valid_handle(h)\n    def info(self,h,version):\n        need(version in (1,2,6,7,13),\'INFO_VERSION\');i=Info();i.version=version;n=D(C.sizeof(i));used=D()\n        self.status(self._info(self.valid_handle(h),C.byref(n),C.byref(i),C.byref(used)),\'GET_INFO_\'+str(version))\n        need(i.version==version,\'INFO_VERSION_CHANGED\');return i.data\n    def verify(self,h,identifier,loaded):\n        need(self.info(h,2).identifier.value()==identifier,\'VHD_ID_MISMATCH\')\n        need(self.info(h,1).size.virtual==SIZE,\'VHD_SIZE_MISMATCH\')\n        st=self.info(h,6).storage;need(st.device==3 and st.vendor.value()==MICROSOFT,\'VHD_PROVIDER_MISMATCH\')\n        need(self.info(h,7).scalar==3,\'NOT_DYNAMIC\')\n        need(self.info(h,13).scalar==int(loaded),\'LOADED_STATE_MISMATCH\')\n    def attach_readonly(self,h):\n        p=Attach(1,0);self.status(self._attach(self.valid_handle(h),None,0x1|0x2,0,C.byref(p),None),\'ATTACH_READONLY_NO_LETTER\')\n    def physical_path(self,h):\n        b=C.create_unicode_buffer(512);n=D(C.sizeof(b));self.status(self._physical(self.valid_handle(h),C.byref(n),b),\'PHYSICAL_PATH\')\n        need(0<n.value<=C.sizeof(b),\'PHYSICAL_LENGTH\');physical_number(b.value);return b.value\n    def close(self,h):\n        need(self._close(self.valid_handle(h))!=0,\'CLOSE_FAILED\');h.value=None\n'
@@ -14,243 +14,193 @@ _module = types.ModuleType('hosted_readonly_trial')
 _module.__file__ = 'hosted_readonly_trial.py'
 sys.modules['hosted_readonly_trial'] = _module
 exec(compile(_source, _module.__file__, "exec"), _module.__dict__)
-_source = '"""Pure, source-only preflight guard; no OS operations, no execution authority.\nInput observations must later come from independently queried native APIs.\nNo device or filesystem operations in this module. An approval-bound adapter is absent.\n"""\nfrom dataclasses import dataclass\nfrom pathlib import PureWindowsPath\nimport re\nfrom functools import wraps\n\nclass Hold(ValueError): pass\n\ndef need(ok, label):\n    if not ok: raise Hold(label)\n\ndef terminal_on_hold(fn):\n    @wraps(fn)\n    def checked(self,*a,**kw):\n        try:return fn(self,*a,**kw)\n        except Hold as exc:\n            self.phase=\'HOLD\';self.last_hold=str(exc)\n            raise\n    return checked\n\ndef plain_text(s):\n    return isinstance(s,str) and bool(s) and s.strip()==s and \'\\x00\' not in s\n\ndef path(s):\n    need(plain_text(s),\'PATH_EMPTY\')\n    p=PureWindowsPath(s)\n    need(p.is_absolute() and len(p.drive)==2 and \'..\' not in p.parts and not any(\':\' in x for x in p.parts[1:]),\'PATH_NOT_LOCAL_CANONICAL\')\n    return str(p).casefold()\n\n@dataclass(frozen=True)\nclass Disk:\n    number:int\n    device_path:str\n    unique_id:str\n    size:int\n    bus:str\n    boot:bool\n    system:bool\n    readonly:bool\n    offline:bool\n    style:str\n\n@dataclass(frozen=True)\nclass Partition:\n    disk_number:int\n    number:int\n    offset:int\n    size:int\n    identity:str\n    kind:str\n    drive_letter:str\n    access_paths:tuple[str,...]\n\n@dataclass(frozen=True)\nclass Volume:\n    identity:str\n    filesystem:str\n    drive_letter:str\n    disk_number:int\n    partition_number:int\n    root_is_plain:bool\n\n@dataclass(frozen=True)\nclass Observation:\n    hosted:bool\n    elevated:bool\n    vhd_path:str\n    reverse_vhd_path:str\n    attached:bool\n    backing_file_identity:str\n    disks:tuple[Disk,...]\n    target_number:int\n    partitions:tuple[Partition,...]\n    target_volumes:tuple[Volume,...]\n    occupied_letters:frozenset[str]\n    # The native adapter must independently enumerate these; not self-reported by child.\n    baseline_other_mappings_unchanged:bool\n    exclusive_fresh_backing:bool\n    vhd_size:int\n    vhd_type:str\n\nclass Guard:\n    """Immutable expected identity and strict per-stage observations.\n    Stage names are not authority: an adapter must re-read before each operation,\n    not use stale objects, and stop on any failed observation or ambiguous result.\n    """\n    SIZE=128*1024*1024\n    def __init__(self, *, fresh_path, backing_file_identity, baseline_disks, baseline_letters, chosen_letter):\n        self.expected_path=path(fresh_path)\n        need(PureWindowsPath(fresh_path).name.lower()==\'empty.vhdx\',\'FIXED_NAME\')\n        need(re.fullmatch(r\'synthetic-vhd-[0-9a-f]{32}\',PureWindowsPath(fresh_path).parent.name) is not None,\'FRESH_NAME\')\n        need(plain_text(backing_file_identity),\'BACKING_ID\')\n        self.backing=backing_file_identity\n        self.base=tuple(baseline_disks);self.base_letters=frozenset(baseline_letters)\n        self.letter=chosen_letter\n        need(self.base and len({d.number for d in self.base})==len(self.base) and all(plain_text(d.device_path) for d in self.base),\'BASELINE_AMBIGUOUS\')\n        need(len({d.device_path.casefold() for d in self.base})==len(self.base),\'BASELINE_PATH_AMBIGUOUS\')\n        need(re.fullmatch(\'[D-Z]\',self.letter) is not None and self.letter not in self.base_letters,\'LETTER_NOT_FRESH\')\n        need(all(re.fullmatch(\'[A-Z]\',x) for x in self.base_letters),\'BASELINE_LETTERS\')\n        self.bound_number=None; self.bound_device=None; self.gpt_id=None; self.partition=None; self.volume_id=None; self.phase=\'NEW\';self.last_hold=None\n    def _disk(self,o,style):\n        need(o.hosted is True and o.elevated is True,\'HOSTED_ADMIN_REQUIRED\')\n        need(o.exclusive_fresh_backing is True and o.backing_file_identity==self.backing,\'BACKING_CUSTODY\')\n        need(o.attached is True and path(o.vhd_path)==self.expected_path and path(o.reverse_vhd_path)==self.expected_path,\'VHD_MAPPING\')\n        need(o.vhd_size==self.SIZE and o.vhd_type==\'Dynamic\',\'VHD_SHAPE\')\n        need(o.baseline_other_mappings_unchanged is True,\'BASELINE_MAPPING_CHANGED\')\n        need(len({d.number for d in o.disks})==len(o.disks),\'DUPLICATE_DISK\')\n        need(len(o.disks)==len(self.base)+1,\'DISK_SET_CHANGED\')\n        need({d for d in o.disks if d.number!=o.target_number}==set(self.base),\'BASELINE_DISKS_CHANGED\')\n        hits=[d for d in o.disks if d.number==o.target_number]\n        need(len(hits)==1,\'TARGET_NOT_UNIQUE\');d=hits[0]\n        need(d.number not in {b.number for b in self.base} and plain_text(d.device_path) and d.device_path.casefold() not in {b.device_path.casefold() for b in self.base},\'TARGET_PREEXISTING\')\n        need(d.bus==\'File Backed Virtual\' and d.size==self.SIZE and d.boot is False and d.system is False and d.readonly is False and d.offline is False,\'TARGET_NOT_OWNED_WRITABLE_VIRTUAL\')\n        need(d.style==style,\'PARTITION_STYLE\')\n        if self.bound_number is not None: need((d.number,d.device_path.casefold())==(self.bound_number,self.bound_device),\'TARGET_REBOUND\')\n        if style==\'GPT\':\n            need(plain_text(d.unique_id) and d.unique_id.casefold() not in {b.unique_id.casefold() for b in self.base if b.unique_id},\'GPT_ID_MISSING_OR_PREEXISTING\')\n            if self.gpt_id is not None: need(d.unique_id.casefold()==self.gpt_id,\'GPT_ID_CHANGED\')\n        return d\n    @terminal_on_hold\n    def before_initialize(self,o):\n        need(self.phase==\'NEW\',\'SEQUENCE\')\n        d=self._disk(o,\'RAW\')\n        need(not o.partitions and not o.target_volumes,\'RAW_NOT_EMPTY\')\n        need(o.occupied_letters==self.base_letters,\'LETTER_SET_CHANGED\')\n        self.bound_number=d.number;self.bound_device=d.device_path.casefold();self.phase=\'INITIALIZE_CHECKED\'\n        return d\n    @terminal_on_hold\n    def before_partition(self,o):\n        need(self.phase==\'INITIALIZE_CHECKED\',\'SEQUENCE\');d=self._disk(o,\'GPT\')\n        # Windows may create a small MSR automatically. Never select it for format.\n        need(len(o.partitions)<=1 and all(p.disk_number==d.number and p.kind==\'MSR\' and p.number>0 and 0<p.size<=16*1024*1024 and p.offset>0 and p.offset+p.size<=d.size and not p.drive_letter and not p.access_paths for p in o.partitions),\'UNEXPECTED_GPT_PARTITION\')\n        need(not o.target_volumes and o.occupied_letters==self.base_letters,\'VOLUME_OR_LETTER_UNEXPECTED\')\n        self.gpt_id=d.unique_id.casefold();self.phase=\'PARTITION_CHECKED\'\n        return d\n    def _data_partition(self,o,d,letter):\n        need(len({p.number for p in o.partitions})==len(o.partitions) and all(p.disk_number==d.number and p.number>0 and p.offset>0 and p.size>0 and p.offset+p.size<=d.size for p in o.partitions),\'PARTITION_SET\')\n        msr=[p for p in o.partitions if p.kind==\'MSR\'];data=[p for p in o.partitions if p.kind==\'BasicData\']\n        need(len(msr)<=1 and len(data)==1 and len(o.partitions)==len(msr)+1 and all(p.size<=16*1024*1024 and not p.drive_letter and not p.access_paths for p in msr),\'PARTITION_TYPES\')\n        p=data[0];need(plain_text(p.identity) and p.size>=32*1024*1024 and p.drive_letter==letter,\'DATA_PARTITION_ID_OR_LETTER\')\n        need(all(p.offset+p.size<=m.offset or m.offset+m.size<=p.offset for m in msr),\'PARTITION_OVERLAP\')\n        identity=(p.disk_number,p.number,p.offset,p.size,p.identity.casefold())\n        if self.partition is not None:need(identity==self.partition,\'PARTITION_REBOUND\')\n        # Access paths may contain the exact volume GUID and the selected root only.\n        # An adapter must independently classify/normalize volume GUID paths.\n        roots=[x for x in p.access_paths if re.fullmatch(r\'[A-Z]:\\\\\',x)]\n        need(roots==([self.letter+\':\\\\\'] if letter else []),\'PARTITION_ACCESS_PATH\')\n        need(all(re.fullmatch(r\'\\\\\\\\\\?\\\\Volume\\{[0-9a-fA-F-]{36}\\}\\\\\',x) or x in roots for x in p.access_paths),\'UNEXPECTED_MOUNT_PATH\')\n        return p,identity\n    @terminal_on_hold\n    def before_format(self,o):\n        need(self.phase==\'PARTITION_CHECKED\',\'SEQUENCE\');d=self._disk(o,\'GPT\');p,identity=self._data_partition(o,d,\'\')\n        need(o.occupied_letters==self.base_letters,\'LETTER_SET_CHANGED\')\n        # Format-Volume -Partition must be available and use this exact partition object.\n        need(len(o.target_volumes)<=1 and all(v.disk_number==d.number and v.partition_number==p.number and v.filesystem in (\'\',\'RAW\',\'Unknown\') and not v.drive_letter for v in o.target_volumes),\'VOLUME_ALREADY_FORMATTED_OR_WRONG\')\n        self.partition=identity;self.phase=\'FORMAT_CHECKED\';return p\n    @terminal_on_hold\n    def before_assign(self,o):\n        need(self.phase==\'FORMAT_CHECKED\',\'SEQUENCE\');d=self._disk(o,\'GPT\');p,_=self._data_partition(o,d,\'\')\n        v=self._volume(o,d,p,\'\');need(o.occupied_letters==self.base_letters,\'LETTER_SET_CHANGED\')\n        self.volume_id=v.identity.casefold();self.phase=\'ASSIGN_CHECKED\';return p\n    def _volume(self,o,d,p,letter):\n        need(len(o.target_volumes)==1,\'VOLUME_COUNT\');v=o.target_volumes[0]\n        need(plain_text(v.identity) and v.filesystem==\'NTFS\' and v.drive_letter==letter and v.disk_number==d.number and v.partition_number==p.number,\'VOLUME_MAPPING\')\n        if self.volume_id is not None:need(v.identity.casefold()==self.volume_id,\'VOLUME_REBOUND\')\n        return v\n    @terminal_on_hold\n    def before_synthetic_write(self,o):\n        need(self.phase==\'ASSIGN_CHECKED\',\'SEQUENCE\');d=self._disk(o,\'GPT\');p,_=self._data_partition(o,d,self.letter);v=self._volume(o,d,p,self.letter)\n        need(o.occupied_letters==self.base_letters|{self.letter} and v.root_is_plain is True,\'ROOT_OR_MAPPING_UNCONFIRMED\')\n        self.phase=\'WRITE_CHECKED\';return v\n    @terminal_on_hold\n    def before_detach(self,o,*,children_stopped,marker_closed):\n        need(self.phase==\'WRITE_CHECKED\',\'SEQUENCE\');d=self._disk(o,\'GPT\');p,_=self._data_partition(o,d,self.letter);v=self._volume(o,d,p,self.letter)\n        need(children_stopped is True and marker_closed is True,\'STOP_OR_HANDLE_UNCONFIRMED\')\n        need(o.occupied_letters==self.base_letters|{self.letter} and v.root_is_plain is True,\'ROOT_OR_MAPPING_UNCONFIRMED\')\n        self.phase=\'DETACH_CHECKED\';return self.expected_path\n    @terminal_on_hold\n    def abort_detach(self,o,*,children_stopped,marker_closed):\n        """Only a previously held owned VHD may be retired after a failure.\n        Does not permit further disk mutation, and ambiguity retains evidence.\n        No cleanup of a volume whose backing/disk identity was never bound.\n        """\n        need(self.phase==\'HOLD\' and self.bound_number is not None,\'ABORT_WITHOUT_BOUND_TARGET\')\n        need(children_stopped is True and marker_closed is True,\'STOP_OR_HANDLE_UNCONFIRMED\')\n        need(o.hosted is True and o.elevated is True and o.attached is True and o.exclusive_fresh_backing is True and o.backing_file_identity==self.backing,\'ABORT_BACKING_UNCONFIRMED\')\n        need(path(o.vhd_path)==self.expected_path and path(o.reverse_vhd_path)==self.expected_path and o.target_number==self.bound_number,\'ABORT_MAPPING\')\n        need(o.vhd_size==self.SIZE and o.vhd_type==\'Dynamic\',\'ABORT_VHD_SHAPE\')\n        matches=[d for d in o.disks if d.number==self.bound_number]\n        need(len(matches)==1 and len(o.disks)==len(self.base)+1 and {d for d in o.disks if d.number!=self.bound_number}==set(self.base),\'ABORT_DISK_SET\')\n        d=matches[0]\n        need(d.device_path.casefold()==self.bound_device and d.bus==\'File Backed Virtual\' and d.size==self.SIZE and d.boot is False and d.system is False,\'ABORT_TARGET_REBOUND\')\n        need(o.baseline_other_mappings_unchanged is True,\'ABORT_BASELINE_MAPPING_CHANGED\')\n        self.phase=\'DETACH_CHECKED\';return self.expected_path\n    @terminal_on_hold\n    def after_detach(self,*,attached,backing_file_identity,remaining_disks,occupied_letters,other_mappings_unchanged):\n        need(self.phase==\'DETACH_CHECKED\',\'SEQUENCE\')\n        need(attached is False and backing_file_identity==self.backing,\'DETACH_OR_BACKING_UNCONFIRMED\')\n        need(set(remaining_disks)==set(self.base) and len(remaining_disks)==len(self.base) and occupied_letters==self.base_letters and other_mappings_unchanged is True,\'BASELINE_NOT_RESTORED\')\n        self.phase=\'CLEANUP_ELIGIBLE\';return True\n'
-assert hashlib.sha256(_source.encode("utf-8")).hexdigest() == '9caf115a06ffd7266c17f34d270bb78abc4f4b3e4c555d124f9414a621c8a1cd'
-_module = types.ModuleType('volume_guard')
-_module.__file__ = 'volume_guard.py'
-sys.modules['volume_guard'] = _module
+_source = "import ctypes as C\nimport os\nfrom virtdisk_backend import P,D,need\nfrom hosted_readonly_trial import Pins\n\nclass RetirePins(Pins):\n    def delete_verified(self,path,h,identity,dir):\n        # Reopen with DELETE access after releasing the non-delete-sharing pin.\n        # The replacement is checked BEFORE marking deletion; deletion applies\n        # to the exact checked handle, never a subsequent path lookup.\n        self.verify_path(path,h,identity,dir)\n        self.close(h)\n        delete=P(self._create(str(path),0x10000,3,None,3,0x02200000,None));self.native.valid_handle(delete);self.handles.append(delete)\n        try:\n            need(self.identity(delete,dir)==identity,'DELETE_IDENTITY_CHANGED')\n            f=self.native.k.SetFileInformationByHandle;f.argtypes=[P,C.c_int,P,D];f.restype=C.c_int32\n            flag=C.c_ubyte(1)\n            need(f(delete,4,C.byref(flag),C.sizeof(flag))!=0,'HANDLE_DELETE_FAILED')\n        finally:self.close(delete)\n        need(not os.path.lexists(path),'OWNED_PATH_REMAINS')\n"
+assert hashlib.sha256(_source.encode("utf-8")).hexdigest() == 'fb3e5176ecdd1d5f9349963d153c89c02d0a18c7353bee281e3b576dbfc404fd'
+_module = types.ModuleType('retire_pins')
+_module.__file__ = 'retire_pins.py'
+sys.modules['retire_pins'] = _module
 exec(compile(_source, _module.__file__, "exec"), _module.__dict__)
 
-"""Hosted-only source candidate. Never run on local Windows. No Git, AppContainer or Core.
-All storage mutations are exact-object and guarded by independently read observations.
+"""One hosted-only read-only lifetime experiment. Not authorized on a personal PC.
+No initialization, partition, format, mount letter, Git, ACL or Core mutation.
+Fresh backing only. Forced exit of the exact synthetic attaching child, then
+independent recovery from the surviving supervisor. No fallback or replay.
 """
 import ctypes as C
-import hashlib,json,os,pathlib,re,stat,subprocess,sys,uuid,time
-from virtdisk_backend import Native, Hold, need, StorageType, GUID, MICROSOFT, Open, Attach, Info, P,D, SIZE, canonical_backing, physical_number
-from hosted_readonly_trial import Pins, plain
-import volume_guard as G
+import hashlib,json,os,pathlib,queue,re,subprocess,sys,threading,uuid
+from virtdisk_backend import Native,Hold,need,StorageType,GUID,MICROSOFT,Open,Attach,Info,P,D,SIZE,canonical_backing,physical_number
+from hosted_readonly_trial import Pins,plain,observe,equal_base,mapping
+from retire_pins import RetirePins
 APPROVED=True
-RUN='R03_VIRTDISK_WRITABLE_DUAL_ID_REPAIR_20261205_1'
-STAGE_PS='# Source-only, invoked by the fixed hosted supervisor. No arbitrary commands.\n$ErrorActionPreference=\'Stop\'\n$ProgressPreference=\'SilentlyContinue\'\n$WarningPreference=\'SilentlyContinue\'\n[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\n[Console]::InputEncoding=[Text.UTF8Encoding]::new($false)\nfunction Need([bool]$ok,[string]$tag) { if(-not $ok){throw $tag} }\nfunction NoLetter($x){ if([string]$x -eq [string][char]0){return \'\'};return [string]$x }\nfunction DiskRow($d){[ordered]@{number=[int]$d.Number;path=[string]$d.Path;id=[string]$d.UniqueId;size=[uint64]$d.Size;bus=[string]$d.BusType;style=[string]$d.PartitionStyle;boot=[bool]$d.IsBoot;system=[bool]$d.IsSystem;readonly=[bool]$d.IsReadOnly;offline=[bool]$d.IsOffline}}\nfunction PartRow($p){[ordered]@{disk=[int]$p.DiskNumber;number=[int]$p.PartitionNumber;id=[string]$p.Guid;offset=[uint64]$p.Offset;size=[uint64]$p.Size;type=[string]$p.GptType;letter=(NoLetter $p.DriveLetter);paths=@($p.AccessPaths|Where-Object{$_}|Sort-Object)}}\nfunction VolRow($v){[ordered]@{id=[string]$v.UniqueId;fs=[string]$v.FileSystem;letter=(NoLetter $v.DriveLetter);path=[string]$v.Path;size=[uint64]$v.Size}}\nfunction Img($x){[ordered]@{image=[string]$x.ImagePath;device=[string]$x.DevicePath;attached=[bool]$x.Attached;size=[uint64]$x.Size;storage=[int]$x.StorageType}}\nfunction Json($x){ ConvertTo-Json -InputObject $x -Depth 12 -Compress }\nNeed ($env:GITHUB_ACTIONS -eq \'true\' -and $env:RUNNER_ENVIRONMENT -eq \'github-hosted\' -and $env:RUNNER_OS -eq \'Windows\' -and $env:GITHUB_RUN_ATTEMPT -eq \'1\' -and $env:GITHUB_EVENT_NAME -eq \'push\') \'HOSTED_FIRST_PUSH_REQUIRED\'\nNeed (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) \'ADMIN_REQUIRED\'\nforeach($n in @(\'Get-Disk\',\'Get-Partition\',\'Get-Volume\',\'Get-DiskImage\',\'Initialize-Disk\',\'New-Partition\',\'Format-Volume\',\'Set-Partition\')){Need ([bool](Get-Command $n -Module Storage -ErrorAction SilentlyContinue)) \'STORAGE_UNAVAILABLE\'}\nNeed ((Get-Command Get-DiskImage -Module Storage).Parameters.ContainsKey(\'ImagePath\') -and (Get-Command Get-DiskImage -Module Storage).Parameters.ContainsKey(\'DevicePath\') -and (Get-Command Get-Volume -Module Storage).Parameters.ContainsKey(\'Partition\') -and (Get-Command Format-Volume -Module Storage).Parameters.ContainsKey(\'Partition\')) \'OBJECT_PARAMETERS_UNAVAILABLE\'\nforeach($n in @(\'Initialize-Disk\',\'New-Partition\',\'Set-Partition\')){Need ((Get-Command $n -Module Storage).Parameters.ContainsKey(\'InputObject\')) \'OBJECT_PARAMETERS_UNAVAILABLE\'}\nNeed (-not (Get-Service -Name ClusSvc -ErrorAction SilentlyContinue|Where-Object Status -eq Running)) \'CLUSTER_RUNNING\'\n$stage=$env:R03_STAGE\nNeed ($stage -in @(\'observe\',\'initialize\',\'partition\',\'format\',\'assign\')) \'STAGE_INVALID\'\n$backing=$env:R03_OBSERVE_IMAGE;$device=$env:R03_OBSERVE_DEVICE\n$ds=@(Storage\\Get-Disk|Sort-Object Number);$ps=@(Storage\\Get-Partition|Sort-Object DiskNumber,PartitionNumber);$vs=@(Storage\\Get-Volume|Sort-Object UniqueId)\n$r=[ordered]@{disks=@($ds|ForEach-Object{DiskRow $_});partitions=@($ps|ForEach-Object{PartRow $_});volumes=@($vs|ForEach-Object{VolRow $_});letters=@([IO.DriveInfo]::GetDrives()|ForEach-Object{$_.Name.Substring(0,1).ToUpperInvariant()}|Sort-Object -Unique);images=@();target_volumes=@();root_is_plain=$false;ps_letters=@(Get-PSDrive -PSProvider FileSystem|ForEach-Object{$_.Name.ToUpperInvariant()}|Sort-Object -Unique)}\n$target=$null;$part=$null\nif($backing){\n    $f=@(Storage\\Get-DiskImage -ImagePath $backing);Need ($f.Count -eq 1) \'FORWARD_NOT_UNIQUE\';$r.images+=,(Img $f[0])\n}\nif($device){\n    Need ($device -match \'^\\\\\\\\\\.\\\\PhysicalDrive(0|[1-9][0-9]{0,8})$\') \'DEVICE_PATH\';$num=[int]$Matches[1]\n    $reverse=@(Storage\\Get-DiskImage -DevicePath $device);Need ($reverse.Count -eq 1) \'REVERSE_NOT_UNIQUE\';$r.images+=,(Img $reverse[0])\n    $hits=@($ds|Where-Object Number -eq $num);Need ($hits.Count -eq 1) \'TARGET_COUNT\';$target=$hits[0]\n    $data=@($ps|Where-Object{$_.DiskNumber -eq $num -and [string]$_.GptType -eq \'{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}\'})\n    Need ($data.Count -le 1) \'DATA_PARTITION_COUNT\'\n    if($data.Count -eq 1){\n       $part=$data[0]\n       # A raw volume may not be enumerated. If enumeration is incomplete the\n       # independent all-volume baseline check will fail closed before mutation.\n       $tv=@(Storage\\Get-Volume -Partition $part -ErrorAction SilentlyContinue)\n       Need ($tv.Count -le 1) \'TARGET_VOLUME_COUNT\'\n       foreach($v in $tv){$vr=VolRow $v;$vr[\'disk\']=[int]$part.DiskNumber;$vr[\'partition\']=[int]$part.PartitionNumber;$r.target_volumes+=,$vr}\n       $letter=NoLetter $part.DriveLetter\n       if($letter){\n          Need ($letter -match \'^[D-Z]$\') \'LETTER_SHAPE\'\n          $rev=@(Storage\\Get-Partition -DriveLetter $letter);Need ($rev.Count -eq 1 -and $rev[0].DiskNumber -eq $num -and $rev[0].Guid -eq $part.Guid -and $rev[0].Offset -eq $part.Offset -and $rev[0].Size -eq $part.Size) \'LETTER_REVERSE_MAPPING\'\n          $ri=Get-Item -LiteralPath ($letter+\':\\\') -Force\n          $r.root_is_plain=($ri.PSIsContainer -and -not ($ri.Attributes -band [IO.FileAttributes]::ReparsePoint))\n       }\n    }\n}\n$snapshot=Json $r\nif($stage -eq \'observe\'){$snapshot;exit 0}\n# Python independently checked the previous complete snapshot, including the\n# unchanged baseline and exact native VHD device. Compare immediately before\n# invoking a fixed cmdlet on the freshly read object, never a supplied number.\n$expected=[Console]::In.ReadToEnd()\nNeed ($snapshot -ceq $expected) \'SNAPSHOT_CHANGED_NO_MUTATION\'\nNeed ($target -and $r.images.Count -eq 2 -and $r.images[0].attached -and $r.images[1].attached -and $r.images[0].image -ieq $backing -and $r.images[1].image -ieq $backing -and $r.images[0].device -ieq $device -and $r.images[1].device -ieq $device) \'MAPPING_CHANGED\'\nNeed ([string]$target.BusType -eq \'File Backed Virtual\' -and [uint64]$target.Size -eq 128MB -and -not $target.IsBoot -and -not $target.IsSystem -and -not $target.IsOffline -and -not $target.IsReadOnly) \'TARGET_SHAPE\'\nswitch($stage){\n \'initialize\' {Need ([string]$target.PartitionStyle -eq \'RAW\' -and @($ps|Where-Object DiskNumber -eq $target.Number).Count -eq 0) \'RAW_REQUIRED\';Storage\\Initialize-Disk -InputObject $target -PartitionStyle GPT -Confirm:$false|Out-Null}\n \'partition\' {Need ([string]$target.PartitionStyle -eq \'GPT\' -and -not $part) \'GPT_NO_DATA_REQUIRED\';Storage\\New-Partition -InputObject $target -UseMaximumSize -GptType \'{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}\'|Out-Null}\n \'format\' {Need ($part -and [string]$target.PartitionStyle -eq \'GPT\' -and -not (NoLetter $part.DriveLetter)) \'UNMOUNTED_DATA_REQUIRED\';Storage\\Format-Volume -Partition $part -FileSystem NTFS -NewFileSystemLabel \'SYNTHETIC\' -Confirm:$false|Out-Null}\n \'assign\' {$letter=$env:R03_LETTER;Need ($part -and [string]$target.PartitionStyle -eq \'GPT\' -and -not (NoLetter $part.DriveLetter) -and $r.target_volumes.Count -eq 1 -and $r.target_volumes[0].fs -eq \'NTFS\' -and $letter -match \'^[D-Z]$\' -and $letter -notin $r.letters -and $letter -notin $r.ps_letters) \'FRESH_NTFS_LETTER_REQUIRED\';Storage\\Set-Partition -InputObject $part -NewDriveLetter ([char]$letter) -Confirm:$false|Out-Null}\n}\n\'{"mutation_returned":true}\'\n'
-class WriteNative(Native):
-    def open_writable_owned(self,backing):
-        st=StorageType(3,GUID.of(MICROSOFT));p=Open();p.version=2;p.v2.readonly=0;h=P()
-        self.status(self._open(C.byref(st),canonical_backing(backing),0,0,C.byref(p),C.byref(h)),'OPEN_WRITABLE')
-        return self.valid_handle(h)
-    def attach_writable_owned(self,h):
-        p=Attach(1,0);self.status(self._attach(self.valid_handle(h),None,0x2,0,C.byref(p),None),'ATTACH_WRITABLE_NO_LETTER')
+RUN='R03_VHD_PERMANENT_READONLY_OWNER_EXIT_20261206_1'
+FLAGS=0x1|0x2|0x4
+RECOVERY_ACCESS=0x40000|0x80000
 
-    def info(self,h,version):
-        if version!=14:return super().info(h,version)
+class LifetimeNative(Native):
+    def __init__(self):
+        super().__init__();self._detach=self.v.DetachVirtualDisk
+        self._detach.argtypes=[P,D,D];self._detach.restype=D
+    def verify_pair(self,h,identifier,loaded):
+        self.verify(h,identifier,loaded)
         i=Info();i.version=14;n=D(C.sizeof(i));used=D()
         self.status(self._info(self.valid_handle(h),C.byref(n),C.byref(i),C.byref(used)),'GET_INFO_14')
-        need(i.version==14,'INFO_VERSION_CHANGED')
-        # GUID occupies bytes 8..23 in the already verified native ABI.
-        need(24<=used.value<=C.sizeof(i),'INFO_14_SIZE')
-        return i.data
-    def sample(self,h,loaded):
-        # In post-init observation only, do not stop at legacy-ID inequality.
-        # All shape and ownership checks remain independent of both identifiers.
-        a=self.info(h,2).identifier.value();b=self.info(h,14).identifier.value()
-        need(self.info(h,1).size.virtual==SIZE,'VHD_SIZE_MISMATCH')
-        st=self.info(h,6).storage;need(st.device==3 and st.vendor.value()==MICROSOFT,'VHD_PROVIDER_MISMATCH')
-        need(self.info(h,7).scalar==3,'NOT_DYNAMIC')
-        need(self.info(h,13).scalar==int(loaded),'LOADED_STATE_MISMATCH')
-        return (a,b)
+        need(i.version==14 and 24<=used.value<=C.sizeof(i) and i.data.identifier.value()==identifier,'VIRTUAL_ID_MISMATCH')
+    def open_recovery(self,backing):
+        # Version 1 RWDepth=0, read-only backing, only DETACH and GET_INFO.
+        st=StorageType(3,GUID.of(MICROSOFT));p=Open();p.version=1;h=P()
+        self.status(self._open(C.byref(st),canonical_backing(backing),RECOVERY_ACCESS,0,C.byref(p),C.byref(h)),'OPEN_RECOVERY')
+        return self.valid_handle(h)
+    def attach_owned_readonly(self,h):
+        p=Attach(1,0);self.status(self._attach(self.valid_handle(h),None,FLAGS,0,C.byref(p),None),'ATTACH_PERMANENT_READONLY')
+    def detach_owned(self,h):
+        self.status(self._detach(self.valid_handle(h),0,0),'DETACH_OWNED')
 
-class DualIdentity:
-    """Stable VHDX identity + exactly one observed legacy-ID transition.
-    Caller must also retain file custody, handle, physical mapping and Guard.
-    No reset, wildcard, or fallback is provided.
-    """
-    def __init__(self,identifier):
-        need(isinstance(identifier,uuid.UUID) and identifier.version==4,'CREATE_ID_TYPE')
-        self.created=identifier;self.legacy=identifier;self.phase='PRE_INIT';self.transition=None
-    def _pair(self,ids):
-        need(isinstance(ids,tuple) and len(ids)==2 and all(isinstance(x,uuid.UUID) and x.int!=0 for x in ids),'DUAL_ID_INVALID')
-        need(ids[1]==self.created,'VIRTUAL_DISK_ID_CHANGED')
-        return ids[0]
-    def check(self,ids):
-        try:
-            need(self.phase in ('PRE_INIT','POST_INIT'),'DUAL_ID_TERMINAL')
-            need(self._pair(ids)==self.legacy,'LEGACY_ID_CHANGED_OUTSIDE_INIT')
-        except Hold:
-            self.phase='HOLD';raise
-    def confirm_initialize(self,first,second,guard,*,initialize_returned):
-        try:
-            need(self.phase=='PRE_INIT' and self.transition is None,'INIT_TRANSITION_REPEATED')
-            need(initialize_returned is True and guard.phase=='PARTITION_CHECKED' and guard.bound_number is not None and bool(guard.bound_device) and bool(guard.gpt_id),'INIT_MAPPING_NOT_CONFIRMED')
-            after=self._pair(first);need(self._pair(second)==after,'POST_INIT_ID_UNSTABLE')
-            # Only the legacy field may change; the creation UUID never changes.
-            self.transition={'identifier_2_before':str(self.legacy),'identifier_2_after':str(after),'virtual_disk_id_14':str(self.created)}
-            self.legacy=after;self.phase='POST_INIT'
-        except Hold:
-            self.phase='HOLD';raise
+def permitted():
+    need(APPROVED is True,'SOURCE_ONLY_NOT_AUTHORIZED')
+    need(os.name=='nt' and all(os.environ.get(k)==v for k,v in {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Windows','GITHUB_RUN_ATTEMPT':'1','GITHUB_EVENT_NAME':'push'}.items()) and str(os.environ.get('GITHUB_RUN_ID','')).isdigit(),'HOSTED_FIRST_PUSH_REQUIRED')
+    need(C.WinDLL('shell32.dll',winmode=0x800).IsUserAnAdmin()!=0,'ADMIN_REQUIRED')
 
-class RetirePins(Pins):
-    def delete_verified(self,path,h,identity,dir):
-        # Reopen with DELETE access after releasing the non-delete-sharing pin.
-        # The replacement is checked BEFORE marking deletion; deletion applies
-        # to the exact checked handle, never a subsequent path lookup.
-        self.verify_path(path,h,identity,dir)
-        self.close(h)
-        delete=P(self._create(str(path),0x10000,3,None,3,0x02200000,None));self.native.valid_handle(delete);self.handles.append(delete)
-        try:
-            need(self.identity(delete,dir)==identity,'DELETE_IDENTITY_CHANGED')
-            f=self.native.k.SetFileInformationByHandle;f.argtypes=[P,C.c_int,P,D];f.restype=C.c_int32
-            flag=C.c_ubyte(1)
-            need(f(delete,4,C.byref(flag),C.sizeof(flag))!=0,'HANDLE_DELETE_FAILED')
-        finally:self.close(delete)
-        need(not os.path.lexists(path),'OWNED_PATH_REMAINS')
+def root_temp():
+    t=pathlib.Path(os.environ['RUNNER_TEMP']);need(t.is_absolute() and t.resolve(strict=True)==t,'TEMP_CANONICAL')
+    for p in (t,*t.parents):plain(p,True)
+    return t
 
-def hosted():
-    return os.name=='nt' and all(os.environ.get(k)==v for k,v in {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Windows','GITHUB_RUN_ATTEMPT':'1','GITHUB_EVENT_NAME':'push'}.items()) and str(os.environ.get('GITHUB_RUN_ID','')).isdigit()
+def file_digest(p):return hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
+def claim_path(t):return t/(RUN+'_'+os.environ['GITHUB_RUN_ID']+'.claim')
 
-def invoke(stage,backing='',device='',letter='',expected=''):
-    need(APPROVED is True and hosted(),'HOSTED_APPROVAL_REQUIRED')
-    need(stage in ('observe','initialize','partition','format','assign'),'STAGE')
-    if stage!='observe':need(bool(expected) and bool(backing) and bool(device),'MUTATION_INPUTS')
-    root=pathlib.Path(os.environ['SystemRoot']);ps=root/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
-    env={k:os.environ[k] for k in ('SystemRoot','WINDIR','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','ProgramFiles','ProgramData','SystemDrive','COMPUTERNAME','USERNAME','USERDOMAIN','HOMEDRIVE','HOMEPATH','PSModulePath','GITHUB_ACTIONS','RUNNER_ENVIRONMENT','RUNNER_OS','GITHUB_RUN_ATTEMPT','GITHUB_EVENT_NAME') if k in os.environ}
-    env.update(PATH=str(root/'System32'),R03_STAGE=stage,R03_OBSERVE_IMAGE=backing,R03_OBSERVE_DEVICE=device,R03_LETTER=letter)
-    # On any timeout or nonzero exit, supervisor retains backing (even if it
-    # observes detach) because a storage provider operation might be in flight.
-    p=subprocess.run([str(ps),'-NoProfile','-NonInteractive','-Command',STAGE_PS],input=expected.encode('utf-8'),env=env,capture_output=True,timeout=18)
-    need(p.returncode==0 and len(p.stdout)<=1024*1024,'STORAGE_STAGE_FAILED_'+stage+'_'+str(p.returncode))
-    raw=p.stdout.decode('utf-8-sig').rstrip('\r\n');data=json.loads(raw)
-    if stage=='observe':
-        need(type(data) is dict and set(data)=={'disks','partitions','volumes','letters','images','target_volumes','root_is_plain','ps_letters'},'OBSERVATION_SCHEMA')
-        need(all(type(data[k]) is list for k in ('disks','partitions','volumes','letters','images','target_volumes','ps_letters')) and type(data['root_is_plain']) is bool,'OBSERVATION_TYPES')
-    else:need(data=={'mutation_returned':True},'MUTATION_RETURN_UNCONFIRMED')
-    return raw,data
+def ready_record(raw,expected_pid):
+    need(isinstance(raw,bytes) and 0<len(raw)<1024 and raw.endswith(b'\n'),'READY_BOUNDED')
+    try:r=json.loads(raw)
+    except (ValueError,UnicodeError):raise Hold('READY_JSON') from None
+    need(type(r) is dict and set(r)=={'pid','device','ready'} and type(r['pid']) is int and r['pid']==expected_pid and r['ready'] is True,'READY_IDENTITY')
+    physical_number(r['device']);return r['device']
 
-def disk(d):return G.Disk(d['number'],d['path'],d['id'],d['size'],d['bus'],d['boot'],d['system'],d['readonly'],d['offline'],d['style'])
-def part(p):
-    kind={'{e3c9e316-0b5c-4db8-817d-f92df00215ae}':'MSR','{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}':'BasicData'}.get(p['type'].lower(),'Unknown')
-    return G.Partition(p['disk'],p['number'],p['offset'],p['size'],p['id'],kind,p['letter'],tuple(p['paths']))
-def letter_set(o):
-    need(len(o['letters'])==len(set(o['letters'])) and all(re.fullmatch('[A-Z]',x) for x in o['letters']),'LETTER_SCHEMA')
-    return frozenset(o['letters'])
-def free_letter(b):
-    occupied=letter_set(b)|frozenset(b['ps_letters'])|{p['letter'] for p in b['partitions']}|{v['letter'] for v in b['volumes']}
-    found=next((x for x in 'ZYXWVUTSRQPONMLKJIHGFED' if x not in occupied),None);need(found is not None,'NO_FREE_LETTER');return found
-
-def make_observation(base,o,backing,device,identity):
-    n=physical_number(device);expected=canonical_backing(backing).casefold()
-    need(len(o['images'])==2,'IMAGE_COUNT')
-    for i in o['images']:
-        need(i['attached'] is True and i['storage']==3 and i['size']==SIZE and canonical_backing(i['image']).casefold()==expected and physical_number(i['device'])==n,'IMAGE_MAPPING')
-    need(len(o['target_volumes'])<=1,'TARGET_VOLUME_COUNT')
-    target_ids=[];vol=[]
-    for v in o['target_volumes']:
-        need(v['id'] and v['id'] not in {b['id'] for b in base['volumes']},'VOLUME_PREEXISTING')
-        matches=[x for x in o['volumes'] if x['id']==v['id']]
-        need(len(matches)==1 and matches[0]=={k:v[k] for k in ('id','fs','letter','path','size')},'VOLUME_FORWARD_REVERSE')
-        target_ids.append(v['id']);vol.append(G.Volume(v['id'],v['fs'],v['letter'],v['disk'],v['partition'],o['root_is_plain']))
-    others=[x for x in o['volumes'] if x['id'] not in target_ids]
-    unchanged=([x for x in o['partitions'] if x['disk']!=n]==base['partitions'] and others==base['volumes'])
-    # PSDrive may omit a new volume or include it; it may not introduce another root.
-    need(set(o['ps_letters'])-set(base['ps_letters'])<=set(o['letters'])-set(base['letters']) and set(base['ps_letters'])<=set(o['ps_letters']),'PSDRIVE_BASELINE_CHANGED')
-    need(len({d['number'] for d in o['disks']})==len(o['disks']),'DUPLICATE_DISKS')
-    need(len({(p['disk'],p['number']) for p in o['partitions']})==len(o['partitions']),'DUPLICATE_PARTITIONS')
-    need(len({v['id'] for v in o['volumes']})==len(o['volumes']),'DUPLICATE_VOLUMES')
-    return G.Observation(True,True,backing,o['images'][1]['image'],True,identity,tuple(disk(d) for d in o['disks']),n,tuple(part(p) for p in o['partitions'] if p['disk']==n),tuple(vol),letter_set(o),unchanged,True,SIZE,'Dynamic')
+def exact_image(o,backing):
+    need(len(o['images'])==1,'IMAGE_COUNT');i=o['images'][0]
+    need(canonical_backing(i['image']).casefold()==canonical_backing(backing).casefold() and type(i['attached']) is bool and i['storage']==3,'IMAGE_IDENTITY')
+    return i
 
 def detached(base,o,backing):
-    need(all(o[k]==base[k] for k in ('disks','partitions','volumes','letters','ps_letters')),'BASELINE_NOT_RESTORED')
-    need(not o['target_volumes'] and len(o['images'])==1,'DETACH_SCHEMA')
-    i=o['images'][0];need(i['attached'] is False and canonical_backing(i['image']).casefold()==canonical_backing(backing).casefold(),'DETACH_IMAGE')
-    return True
+    i=exact_image(o,backing)
+    need(i['attached'] is False and equal_base(base,o),'DETACH_BASELINE_UNCONFIRMED')
 
-def stage_check(guard,stage,o):
-    methods={'initialize':guard.before_initialize,'partition':guard.before_partition,'format':guard.before_format,'assign':guard.before_assign,'marker':guard.before_synthetic_write}
-    need(stage in methods,'STAGE_UNKNOWN');return methods[stage](o)
+def verify_retained(base,o,backing,device,expected_device=None):
+    if expected_device is not None:need(device.casefold()==expected_device.casefold(),'DEVICE_REBOUND')
+    return mapping(base,o,backing,device)
+
+def child():
+    permitted();t=root_temp();p=claim_path(t);plain(p,False)
+    need(p.stat().st_size<=4096,'CLAIM_TOO_LARGE')
+    data=json.loads(p.read_text(encoding='ascii'))
+    need(set(data)=={'run','parent','backing','identifier','root_id','file_id','source_sha256','baseline_sha256'} and data['run']==RUN and data['parent']==os.getppid() and data['source_sha256']==file_digest(__file__),'CLAIM_IDENTITY')
+    backing=pathlib.Path(canonical_backing(data['backing']));need(backing.parent.parent==t,'OWNED_ROOT')
+    identifier=uuid.UUID(data['identifier']);need(identifier.version==4,'CREATE_ID')
+    n=LifetimeNative();pins=Pins(n);h=None
+    try:
+        rh,rid=pins.open(backing.parent,True);fh,fid=pins.open(backing,False)
+        need(list(rid)==data['root_id'] and list(fid)==data['file_id'],'CHILD_BACKING_MISMATCH')
+        h=n.open_readonly(str(backing));n.verify_pair(h,identifier,False)
+        pins.verify_path(backing.parent,rh,rid,True);pins.verify_path(backing,fh,fid,False)
+        n.attach_owned_readonly(h);n.verify_pair(h,identifier,True)
+        print(json.dumps({'pid':os.getpid(),'device':n.physical_path(h),'ready':True}),flush=True)
+        # Parent deliberately terminates this exact process. EOF is a failure
+        # path: close our own handle; the permanent attachment can remain.
+        sys.stdin.buffer.read(1)
+    finally:
+        if h is not None:n.close(h)
+        pins.close_all()
+    raise Hold('PARENT_PIPE_ENDED')
 
 def run():
-    need(APPROVED is True,'SOURCE_ONLY_NOT_AUTHORIZED');need(hosted(),'HOSTED_FIRST_PUSH_REQUIRED')
-    need(C.WinDLL('shell32.dll',winmode=0x800).IsUserAnAdmin()!=0,'ADMIN_REQUIRED')
-    deadline=time.monotonic()+120
-    n=WriteNative();pins=RetirePins(n);root=backing=None;rh=fh=vh=None;rid=fid=None;base=None;guard=None;ids=None;made=False;attach_attempted=False;uncertain=False;failure=cleanup=None;checks={};stage='preflight'
+    permitted();t=root_temp();n=LifetimeNative();pins=RetirePins(n)
+    root=backing=rh=fh=rid=fid=h=proc=None;base=None;identifier=None;device=None
+    failure=cleanup=None;checks={};stage='preflight';spawned=False;stopped=False
+    def custody():
+        pins.verify_path(root,rh,rid,True);pins.verify_path(backing,fh,fid,False)
+    def stop_child():
+        nonlocal stopped
+        if proc is None:
+            need(not spawned,'CHILD_HANDLE_UNCONFIRMED');stopped=True;return
+        if proc.poll() is None:proc.kill()
+        proc.wait(timeout=8);need(proc.poll() is not None,'CHILD_STOP_UNCONFIRMED');stopped=True
     try:
-        _,base=invoke('observe');need(not base['images'] and not base['target_volumes'] and bool(base['disks']),'BASELINE_SCHEMA');letter=free_letter(base)
-        temp=pathlib.Path(os.environ['RUNNER_TEMP']);need(temp.is_absolute() and temp.resolve(strict=True)==temp,'TEMP_CANONICAL')
-        for p in (temp,*temp.parents):plain(p,True)
-        with (temp/(RUN+'_'+os.environ['GITHUB_RUN_ID']+'.claim')).open('x',encoding='ascii') as f:f.write(RUN+'\n');f.flush();os.fsync(f.fileno())
-        root=temp/('synthetic-vhd-'+uuid.uuid4().hex);root.mkdir(exist_ok=False);rh,rid=pins.open(root,True)
-        backing=root/'empty.vhdx';identifier=uuid.uuid4();ids=DualIdentity(identifier);stage='create'
-        vh=n.create_empty(str(backing),identifier);made=True;plain(backing,False);fh,fid=pins.open(backing,False);ids.check(n.sample(vh,False));n.close(vh);vh=None
-        guard=G.Guard(fresh_path=str(backing),backing_file_identity=str(fid),baseline_disks=tuple(disk(d) for d in base['disks']),baseline_letters=letter_set(base),chosen_letter=letter)
-        def verify(loaded):
-            pins.verify_path(root,rh,rid,True);pins.verify_path(backing,fh,fid,False);ids.check(n.sample(vh,loaded))
-        stage='attach';vh=n.open_writable_owned(str(backing));verify(False);need(invoke('observe')[1]==base,'BEFORE_ATTACH_BASELINE')
-        attach_attempted=True;n.attach_writable_owned(vh);verify(True);device=n.physical_path(vh);checks['native_attachment_bound']=True
-        def observe_bound():
-            verify(True);need(n.physical_path(vh).casefold()==device.casefold(),'DEVICE_REBOUND')
-            raw,o=invoke('observe',str(backing),device)
-            verify(True);need(n.physical_path(vh).casefold()==device.casefold(),'DEVICE_REBOUND')
-            return raw,make_observation(base,o,str(backing),device,str(fid))
-        # Exact pre-init contract is unchanged. Only the proven GPT transition
-        # may update the legacy comparison value, after independent mapping.
-        stage='initialize';need(time.monotonic()<deadline,'HOSTED_OPERATION_BUDGET')
-        raw,o=observe_bound();stage_check(guard,stage,o);verify(True)
-        need(n.physical_path(vh).casefold()==device.casefold() and time.monotonic()<deadline,'PRE_INIT_BOUND_OR_BUDGET')
-        uncertain=True;invoke(stage,str(backing),device,letter,raw);uncertain=False;checks['initialize_returned']=True
-        stage='partition'
-        def transition_sample():
-            pins.verify_path(root,rh,rid,True);pins.verify_path(backing,fh,fid,False)
-            need(n.physical_path(vh).casefold()==device.casefold(),'DEVICE_REBOUND')
-            result=n.sample(vh,True)
-            pins.verify_path(root,rh,rid,True);pins.verify_path(backing,fh,fid,False)
-            need(n.physical_path(vh).casefold()==device.casefold(),'DEVICE_REBOUND')
-            return result
-        first=transition_sample();raw,observed=invoke('observe',str(backing),device)
-        o=make_observation(base,observed,str(backing),device,str(fid));stage_check(guard,stage,o)
-        second=transition_sample();ids.confirm_initialize(first,second,guard,initialize_returned=checks.get('initialize_returned'))
-        verify(True);need(n.physical_path(vh).casefold()==device.casefold() and time.monotonic()<deadline,'PARTITION_BOUND_OR_BUDGET')
-        checks['dual_id_transition_bound']=True
-        uncertain=True;invoke(stage,str(backing),device,letter,raw);uncertain=False;checks['partition_returned']=True
-        for stage in ('format','assign'):
-            need(time.monotonic()<deadline,'HOSTED_OPERATION_BUDGET')
-            raw,o=observe_bound();stage_check(guard,stage,o)
-            need(time.monotonic()<deadline,'HOSTED_OPERATION_BUDGET')
-            if stage=='assign':need(letter not in o.occupied_letters,'LETTER_OCCUPIED')
-            uncertain=True;invoke(stage,str(backing),device,letter,raw);uncertain=False;checks[stage+'_returned']=True
-        stage='marker';need(time.monotonic()<deadline,'HOSTED_OPERATION_BUDGET');_,o=observe_bound();stage_check(guard,stage,o)
-        drive=pathlib.Path(letter+':\\');plain(drive,True);marker=drive/'synthetic-marker.bin';payload=b'hosted native writable VHD only\n'
-        # The exact volume mapping was just checked. No existing file is opened for write.
-        with marker.open('xb') as f:
-            import msvcrt
-            created_id=pins.identity(P(msvcrt.get_osfhandle(f.fileno())),False)
-            f.write(payload);f.flush();os.fsync(f.fileno())
-        mh,mid=pins.open(marker,False);need(mid==created_id,'MARKER_REBOUND')
-        need(marker.read_bytes()==payload,'MARKER_MISMATCH');_,o=observe_bound()
-        # Recheck full disk/partition/volume binding without advancing guard.
-        d=guard._disk(o,'GPT');p,_=guard._data_partition(o,d,letter);v=guard._volume(o,d,p,letter)
-        need(o.occupied_letters==guard.base_letters|{letter} and v.root_is_plain is True,'MARKER_DELETE_MAPPING_CHANGED')
-        pins.delete_verified(marker,mh,mid,False);checks['marker_read_write_delete']=True
-        _,o=observe_bound();guard.before_detach(o,children_stopped=True,marker_closed=True)
-        stage='retire';verify(True);n.close(vh);vh=None;checks['attachment_handle_closed']=True
-    except Exception as exc:
-        failure=stage+':'+(str(exc) if isinstance(exc,(Hold,G.Hold)) else type(exc).__name__)
+        base=observe();need(not base['images'],'BASELINE_IMAGES')
+        claim=claim_path(t)
+        # Reserve before creating any VHD. The claim is never removed.
+        with claim.open('x',encoding='ascii') as f:f.write('RESERVED\n');f.flush();os.fsync(f.fileno())
+        root=t/('synthetic-vhd-'+uuid.uuid4().hex);root.mkdir(exist_ok=False);rh,rid=pins.open(root,True)
+        backing=root/'empty.vhdx';identifier=uuid.uuid4();stage='create'
+        h=n.create_empty(str(backing),identifier);plain(backing,False);fh,fid=pins.open(backing,False)
+        n.verify_pair(h,identifier,False);n.close(h);h=None
+        checks['fresh_backing_bound']=True
+        stage='recovery_preflight';custody();h=n.open_recovery(str(backing));n.verify_pair(h,identifier,False);n.close(h);h=None
+        need(equal_base(base,observe()),'BEFORE_ATTACH_BASELINE');custody()
+        checks['recovery_open_preflight']=True
+        # Flush exact synthetic recovery identity before handing off. No live
+        # parent VHD handle remains when the attaching child is launched.
+        record={'run':RUN,'parent':os.getpid(),'backing':str(backing),'identifier':str(identifier),'root_id':list(rid),'file_id':list(fid),'source_sha256':file_digest(__file__),'baseline_sha256':hashlib.sha256(json.dumps(base,sort_keys=True).encode()).hexdigest()}
+        with claim.open('r+',encoding='ascii') as f:
+            need(f.read()=='RESERVED\n','CLAIM_CHANGED');f.seek(0);json.dump(record,f,sort_keys=True);f.truncate();f.flush();os.fsync(f.fileno())
+        checks['identity_journal_flushed']=True
+        stage='spawn';spawned=True
+        env={k:os.environ[k] for k in ('SystemRoot','WINDIR','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','SystemDrive','RUNNER_TEMP','GITHUB_ACTIONS','RUNNER_ENVIRONMENT','RUNNER_OS','GITHUB_RUN_ATTEMPT','GITHUB_EVENT_NAME','GITHUB_RUN_ID') if k in os.environ}
+        env['PATH']=str(pathlib.Path(os.environ['SystemRoot'])/'System32')
+        proc=subprocess.Popen([sys.executable,'-I','-B',str(pathlib.Path(__file__).resolve()),'--owned-child'],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,close_fds=True,creationflags=0x8)
+        q=queue.Queue(1)
+        def read_ready():
+            try:q.put(proc.stdout.readline(1024))
+            except Exception:q.put(b'')
+        threading.Thread(target=read_ready,daemon=True).start()
+        stage='ready'
+        try:raw=q.get(timeout=22)
+        except queue.Empty:raise Hold('READY_TIMEOUT') from None
+        device=ready_record(raw,proc.pid);need(proc.poll() is None,'CHILD_EXIT_BEFORE_OBSERVE')
+        custody();verify_retained(base,observe(str(backing),device),str(backing),device);custody()
+        checks['attached_mapping_verified']=True
+        stage='owner_exit';need(proc.poll() is None,'CHILD_EXIT_BEFORE_FORCED_STOP');stop_child()
+        need(proc.returncode==1,'FORCED_EXIT_CODE_UNCONFIRMED')
+        checks['attaching_child_terminated']=True
+        # Native attaching handle died with the child. Parent has not opened a
+        # VHD handle since preflight. Storage observations are read-only.
+        stage='retention';custody();verify_retained(base,observe(str(backing),device),str(backing),device);custody()
+        checks['retained_after_owner_exit']=True
+    except Exception as e:failure=stage+':'+(str(e) if isinstance(e,Hold) else type(e).__name__)
     finally:
         try:
-            # Any failed/timeout mutation is ambiguous. Never unlink backing
-            # on that path; only close our own non-permanent native handle.
-            if vh is not None:n.close(vh);vh=None
-            if made and fh is not None and not uncertain:
-                _,o=invoke('observe',str(backing));detached(base,o,str(backing));checks['detached_baseline_restored']=True
-                if failure is None:
-                    guard.after_detach(attached=False,backing_file_identity=str(fid),remaining_disks=tuple(disk(d) for d in o['disks']),occupied_letters=letter_set(o),other_mappings_unchanged=True)
-                    need(list(root.iterdir())==[backing],'ROOT_CONTENT_CHANGED');pins.delete_verified(backing,fh,fid,False);fh=None
+            stop_child()
+            if h is not None:n.close(h);h=None
+            if fh is not None and stopped:
+                custody();o=observe(str(backing));i=exact_image(o,str(backing))
+                if i['attached']:
+                    actual=i['device'];physical_number(actual)
+                    verify_retained(base,observe(str(backing),actual),str(backing),actual,device)
+                    custody();h=n.open_recovery(str(backing));n.verify_pair(h,identifier,True)
+                    need(n.physical_path(h).casefold()==actual.casefold(),'RECOVERY_DEVICE_REBOUND')
+                    verify_retained(base,observe(str(backing),actual),str(backing),actual,device);custody()
+                    n.verify_pair(h,identifier,True);need(n.physical_path(h).casefold()==actual.casefold(),'RECOVERY_DEVICE_REBOUND')
+                    n.detach_owned(h);n.close(h);h=None;checks['explicit_detach_returned']=True
+                detached(base,observe(str(backing)),str(backing));checks['detached_baseline_restored']=True
+                # Retain backing for every failed/ambiguous experiment, even if detached.
+                if failure is None and checks.get('explicit_detach_returned') is True:
+                    custody();need(list(root.iterdir())==[backing],'ROOT_CONTENT_CHANGED')
+                    pins.delete_verified(backing,fh,fid,False);fh=None
                     need(not list(root.iterdir()),'ROOT_NOT_EMPTY');pins.delete_verified(root,rh,rid,True);rh=None;checks['scratch_removed']=True
-            if uncertain:cleanup='STORAGE_OPERATION_UNCERTAIN_BACKING_RETAINED'
-        except Exception as exc:cleanup=str(exc) if isinstance(exc,(Hold,G.Hold)) else type(exc).__name__
+        except Exception as e:cleanup=str(e) if isinstance(e,Hold) else type(e).__name__
         finally:
-            try:pins.close_all()
-            except Exception:cleanup=cleanup or 'PIN_CLOSE_FAILED'
-    success=failure is None and cleanup is None and all(checks.get(k) is True for k in ('native_attachment_bound','initialize_returned','dual_id_transition_bound','partition_returned','format_returned','assign_returned','marker_read_write_delete','attachment_handle_closed','detached_baseline_restored','scratch_removed'))
-    return dict(status='PASS' if success else 'HOLD',classification='HOSTED_NATIVE_WRITABLE_STORAGE_ONLY',checks=checks,failure=failure,cleanup_failure=cleanup,backing_may_remain=not checks.get('scratch_removed',False),dual_id_transition=ids.transition if ids else None,attach_attempted=attach_attempted,core_changed=False,git_started=False,appcontainer_started=False,native_pc_proven=False,run=RUN)
+            try:
+                if h is not None:n.close(h)
+                pins.close_all()
+            except Exception:cleanup=cleanup or 'HANDLE_CLOSE_FAILED'
+            if proc is not None:
+                for f in (proc.stdin,proc.stdout):
+                    if f is not None and stopped:f.close()
+    required=('fresh_backing_bound','recovery_open_preflight','identity_journal_flushed','attached_mapping_verified','attaching_child_terminated','retained_after_owner_exit','explicit_detach_returned','detached_baseline_restored','scratch_removed')
+    ok=failure is None and cleanup is None and all(checks.get(k) is True for k in required)
+    return dict(status='PASS' if ok else 'HOLD',classification='HOSTED_READONLY_SINGLE_OWNER_EXIT_RECOVERY_ONLY',checks=checks,failure=failure,cleanup_failure=cleanup,backing_may_remain=not checks.get('scratch_removed',False),child_stop_confirmed=stopped,core_changed=False,formatted=False,git_started=False,appcontainer_started=False,simultaneous_death_proven=False,native_pc_proven=False,run=RUN)
 if __name__=='__main__':
-    try:r=run()
-    except Exception as exc:r={'status':'HOLD','failure':str(exc) if isinstance(exc,(Hold,G.Hold)) else type(exc).__name__,'run':RUN}
-    print('PROBE_RESULT '+json.dumps(r,sort_keys=True),flush=True);sys.exit(0 if r['status']=='PASS' else 3)
+    try:
+        if sys.argv[1:]==['--owned-child']:child()
+        else:
+            need(not sys.argv[1:],'ARGUMENTS_FORBIDDEN');r=run();print('PROBE_RESULT '+json.dumps(r,sort_keys=True),flush=True);sys.exit(0 if r['status']=='PASS' else 3)
+    except Exception as e:
+        print('PROBE_RESULT '+json.dumps({'status':'HOLD','failure':str(e) if isinstance(e,Hold) else type(e).__name__,'run':RUN},sort_keys=True),flush=True);sys.exit(3)
