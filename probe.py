@@ -5,7 +5,7 @@ import ctypes as C
 import hashlib,json,os,pathlib,queue,subprocess,sys,threading,time,uuid,stat,re,traceback
 P=C.c_void_p;D=C.c_uint32
 APPROVED=True
-RUN='R03_ACTIVE_JOB_OWNER_LOSS_DIAGNOSTIC_20261206_1'
+RUN='R03_ACTIVE_JOB_DETACHED_OWNER_LOSS_REPAIR1_20261206_1'
 class Hold(RuntimeError):pass
 def need(ok,why):
     if not ok:raise Hold(why)
@@ -70,7 +70,13 @@ class ActiveJob:
         state=Accounting();native_checked(self.query(self.job,1,C.byref(state),C.sizeof(state),None),'ACTIVE_ACCOUNTING')
         limits=Extended();native_checked(self.query(self.job,9,C.byref(limits),C.sizeof(limits),None),'ACTIVE_LIMITS')
         member=B();native_checked(native_api(self.k,'IsProcessInJob',[P,P,C.POINTER(B)])(self.pi.process,self.job,C.byref(member)),'ACTIVE_MEMBERSHIP')
-        need(limits.basic.flags==0x2000 and state.total==1 and state.active==1 and member.value==1 and self.wait(self.pi.process,0)==258 and process_facts(self.k,self.pi.process)==self.identity,'ACTIVE_JOB_STATE_CHANGED')
+        # Preserve every old predicate; distinguish the exact failing observation.
+        need(limits.basic.flags==0x2000,f'ACTIVE_JOB_FLAGS_{limits.basic.flags}')
+        need(state.total==1,f'ACTIVE_JOB_TOTAL_{state.total}')
+        need(state.active==1,f'ACTIVE_JOB_ACTIVE_{state.active}')
+        need(member.value==1,'ACTIVE_JOB_MEMBER_MISMATCH')
+        wait=self.wait(self.pi.process,0);need(wait==258,f'ACTIVE_JOB_WAIT_{wait}')
+        need(process_facts(self.k,self.pi.process)==self.identity,'ACTIVE_JOB_PROCESS_ID_CHANGED')
         return True
     def start(self):
         # Created only once, unnamed, noninheritable. Child is assigned at
@@ -88,7 +94,7 @@ class ActiveJob:
             si=StartupEx();si.startup.cb=C.sizeof(si);si.attrs=C.cast(attrs,P)
             cmd=C.create_unicode_buffer(subprocess.list2cmdline([sys.executable,'-I','-B','-S','-c',ACTIVE_CODE,str(self.c/ACTIVE_MARKER),nonce]))
             system=os.environ['SystemRoot'];env=C.create_unicode_buffer('\0'.join(k+'='+v for k,v in sorted({'SystemRoot':system,'WINDIR':system,'PATH':system+'\\System32','TEMP':str(self.c),'TMP':str(self.c)}.items(),key=lambda x:x[0].upper()))+'\0\0')
-            native_checked(native_api(self.k,'CreateProcessW',[C.c_wchar_p,C.c_wchar_p,P,P,B,D,P,C.c_wchar_p,C.POINTER(StartupEx),C.POINTER(PI)])(sys.executable,cmd,None,None,False,0x00080000|0x400|4|0x08000000,env,str(self.c),C.byref(si),C.byref(self.pi)),'ACTIVE_CREATE_SUSPENDED')
+            native_checked(native_api(self.k,'CreateProcessW',[C.c_wchar_p,C.c_wchar_p,P,P,B,D,P,C.c_wchar_p,C.POINTER(StartupEx),C.POINTER(PI)])(sys.executable,cmd,None,None,False,0x00080000|0x400|4|0x00000008,env,str(self.c),C.byref(si),C.byref(self.pi)),'ACTIVE_CREATE_SUSPENDED')
             self.identity=process_facts(self.k,self.pi.process);need(self.identity['pid']==self.pi.pid,'ACTIVE_PID');self.active()
             need(native_api(self.k,'ResumeThread',[P],D)(self.pi.thread)==1,'ACTIVE_RESUME_COUNT')
         finally:delete(attrs)
