@@ -1,139 +1,132 @@
-"""Synthetic hosted Windows independent parent observation of an owned child; no AIKA, provider, policy or network operations."""
+"""Synthetic WFP evidence classifier and read-only layer lookup, no policy changes."""
 import ctypes as C
-from ctypes import wintypes as W
-import hashlib, json, os, pathlib, sys, subprocess, threading, queue
-
-RUN="R03_HOSTED_SUPERVISED_MODULE_CHECKPOINTS_20261208_1"
+import ipaddress, json, re, socket, sys, uuid
+RUN="R03_HOSTED_WFP_LAYER_AND_EVIDENCE_MATRIX_20261208_1"
+LAYERS={
+ "CONNECT_V4":("c38d57d1-05a7-4c33-904f-7fbceee60e82",4,0x3901),
+ "CONNECT_V6":("4a72393b-319f-44bc-84c3-ba54dcb3b6b4",6,0x3901),
+ "RECV_ACCEPT_V4":("e1cd9fe7-f4b5-4273-96c0-592e487b8650",4,0x3900),
+ "RECV_ACCEPT_V6":("a3b42c97-9f04-4672-b87e-cee9c483257f",6,0x3900)}
+REQ=0x1|0x2|0x4|0x8|0x10|0x20|0x100|0x400
 def need(ok,label):
-    if not ok: raise RuntimeError(label)
-def norm(p):
-    return os.path.normcase(os.path.realpath(p))
-def observe(child,extension):
-    need(os.name=="nt","windows_required")
-    k=C.WinDLL("kernel32.dll",use_last_error=True,winmode=0x800)
-    class Entry(C.Structure):
-        _fields_=[("dwSize",W.DWORD),("th32ModuleID",W.DWORD),("th32ProcessID",W.DWORD),
-                  ("GlblcntUsage",W.DWORD),("ProccntUsage",W.DWORD),("modBaseAddr",C.POINTER(C.c_ubyte)),
-                  ("modBaseSize",W.DWORD),("hModule",W.HMODULE),("szModule",W.WCHAR*256),("szExePath",W.WCHAR*260)]
-    def bind(name,args,result):
-        f=getattr(k,name);f.argtypes=args;f.restype=result;return f
-    open_process=bind("OpenProcess",[W.DWORD,W.BOOL,W.DWORD],W.HANDLE)
-    get_pid=bind("GetProcessId",[W.HANDLE],W.DWORD)
-    enum=bind("K32EnumProcessModulesEx",[W.HANDLE,C.POINTER(W.HMODULE),W.DWORD,C.POINTER(W.DWORD),W.DWORD],W.BOOL)
-    filename=bind("K32GetModuleFileNameExW",[W.HANDLE,W.HMODULE,W.LPWSTR,W.DWORD],W.DWORD)
-    snap=bind("CreateToolhelp32Snapshot",[W.DWORD,W.DWORD],W.HANDLE)
-    first=bind("Module32FirstW",[W.HANDLE,C.POINTER(Entry)],W.BOOL)
-    next_=bind("Module32NextW",[W.HANDLE,C.POINTER(Entry)],W.BOOL)
-    close=bind("CloseHandle",[W.HANDLE],W.BOOL)
-    def psapi(proc):
-        a=(W.HMODULE*1024)();n=W.DWORD()
-        need(enum(proc,a,C.sizeof(a),C.byref(n),3),"psapi")
-        need(0<n.value<=C.sizeof(a) and n.value%C.sizeof(W.HMODULE)==0,"psapi_bound")
-        out={}
-        for h in a[:n.value//C.sizeof(W.HMODULE)]:
-            b=C.create_unicode_buffer(32768);v=filename(proc,h,b,len(b))
-            need(0<v<len(b)-1,"path_bound")
-            need(h not in out,"duplicate_handle")
-            out[h]=norm(b.value)
-        return out
-    def toolhelp():
-        h=snap(0x18,child.pid);need(h not in (None,C.c_void_p(-1).value),"snapshot")
-        out={}
-        try:
-            e=Entry();e.dwSize=C.sizeof(e)
-            need(first(h,C.byref(e)),"first")
-            while True:
-                need(len(out)<1024 and e.th32ProcessID==child.pid,"snapshot_bound")
-                need(e.hModule not in out and len(e.szExePath)<259,"snapshot_entry")
-                out[e.hModule]=norm(e.szExePath)
-                e.dwSize=C.sizeof(e)
-                C.set_last_error(0)
-                if not next_(h,C.byref(e)):
-                    need(C.get_last_error()==18,"snapshot_end")
-                    break
-        finally:
-            need(close(h),"snapshot_close")
-        return out
-    def checkpoint(proc):
-        need(child.poll() is None and get_pid(proc)==child.pid,'child_identity')
-        a=psapi(proc);b=toolhelp()
-        need(a==b,"independent_views_disagree")
-        return a
-    proc=open_process(0x410,False,child.pid)
-    need(bool(proc),"owned_child_read_handle")
+    if not ok:raise RuntimeError(label)
+def uint(x,lo,hi):
+    return type(x) is int and lo<=x<=hi
+def hx(x,n):
+    return type(x) is str and re.fullmatch("[0-9a-f]{"+str(n)+"}",x) is not None
+def match(row,exp):
+    # Normalized synthetic records only; caller must establish native field provenance.
     try:
-        before=checkpoint(proc)
-        path=extension()
-        after=checkpoint(proc)
-    finally:
-        need(close(proc),"observation_handle_close")
-    added=set(after.values())-set(before.values())
-    need(norm(path) in added,"dynamic_extension_not_observed")
-    need(set(before.values())<=set(after.values()),"baseline_disappeared")
-    need(0<len(added)<=32,"delta_bound")
-    rows=[]
-    root=norm(sys.base_prefix)
-    for p in sorted(added):
-        q=pathlib.Path(p)
-        need(os.path.commonpath([root,p])==root,"unexpected_dynamic_path")
-        a=q.stat();need(q.is_file() and 0<a.st_size<=64*1024*1024,"file_bound")
-        h=hashlib.sha256()
-        with q.open("rb") as f:
-            for block in iter(lambda:f.read(65536),b""):h.update(block)
-        b=q.stat()
-        need((a.st_size,a.st_mtime_ns,a.st_ino)==(b.st_size,b.st_mtime_ns,b.st_ino),"file_changed")
-        rows.append({"relative":os.path.relpath(p,root),"bytes":b.st_size,"sha256":h.hexdigest()})
-    return {"before_modules":len(before),"after_modules":len(after),"dynamic_files":rows,
-            "dual_view_agrees_at_both_checkpoints":True,"dynamic_extension_observed":True,
-            "mapped_bytes_verified":False,"transient_loads_covered":False,"independent_parent_observer":True,"read_handle_only":True}
-def supervised():
-    fixture=("import sys\n"
-             "assert '_sqlite3' not in sys.modules\n"
-             "print('READY',flush=True)\n"
-             "assert sys.stdin.readline().strip()=='LOAD'\n"
-             "import _sqlite3\n"
-             "print(_sqlite3.__file__,flush=True)\n"
-             "assert sys.stdin.readline().strip()=='STOP'\n")
-    child=subprocess.Popen([sys.executable,"-I","-B","-S","-X","utf8","-c",fixture],
-        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-        text=True,encoding="utf-8",errors="strict",close_fds=True,creationflags=0x08000000)
-    q=queue.Queue(maxsize=3)
-    def drain():
-        try:
-            for _ in range(3):
-                row=child.stdout.readline(4096)
-                q.put(row,timeout=2)
-                if not row:break
-        except BaseException:
-            try:q.put("",timeout=1)
-            except queue.Full:pass
-    t=threading.Thread(target=drain,daemon=True);t.start()
-    def line():
-        s=q.get(timeout=10)
-        need(0<len(s)<4096 and s.endswith("\n"),"child_protocol")
-        return s.strip()
-    def extension():
-        child.stdin.write("LOAD\n");child.stdin.flush()
-        return line()
+        _,family,direction=LAYERS[exp["layer"]]
+        v=0 if family==4 else 1
+        ip=ipaddress.ip_address("127.0.0.1" if family==4 else "::1").packed.hex()
+        exact={"event_type":3,"ip_version":v,"address_family":v,
+            "protocol":exp["protocol"],"direction":direction,
+            "local_hex":ip,"remote_hex":ip,"loopback":True,
+            "local_port":exp["local_port"],"remote_port":exp["remote_port"],
+            "filter_id":exp["filter_id"],"layer_id":exp["layer_id"],
+            "sid_hex":exp["sid_hex"],"app_sha256":exp["app_sha256"]}
+        if type(row) is not dict or type(exp) is not dict:return False
+        if type(exp["protocol"]) is not int or exp["protocol"] not in (6,17):return False
+        if not all(uint(exp[x],1,65535) for x in ("local_port","remote_port","layer_id")):return False
+        if exp["local_port"]==exp["remote_port"]:return False
+        if not uint(exp["filter_id"],1,2**64-1):return False
+        if not hx(exp["sid_hex"],80) or not hx(exp["app_sha256"],64):return False
+        if not all(uint(exp[x],1,2**64-1) for x in ("start","end")):return False
+        if not 0<exp["end"]-exp["start"]<=1200000000:return False
+        if not uint(row.get("flags"),0,2**32-1) or row["flags"]&REQ!=REQ:return False
+        if not uint(row.get("filetime"),exp["start"],exp["end"]):return False
+        return all(type(row.get(k)) is type(val) and row[k]==val for k,val in exact.items())
+    except (TypeError,KeyError,ValueError):return False
+class GUID(C.Structure):
+    _fields_=[("d1",C.c_uint32),("d2",C.c_uint16),("d3",C.c_uint16),("d4",C.c_uint8*8)]
+P=C.c_void_p; U=C.c_uint32
+class Display(C.Structure):
+    _fields_=[("name",P),("description",P)]
+class Layer(C.Structure):
+    _fields_=[("key",GUID),("display",Display),("flags",U),("numFields",U),("fields",P),
+              ("defaultSubLayerKey",GUID),("layerId",C.c_uint16)]
+def live_ids():
+    need(sys.platform=="win32" and C.sizeof(P)==8,"platform")
+    need(C.sizeof(Layer)==72 and Layer.layerId.offset==64 and Layer.fields.offset==40,"abi")
+    dll=C.WinDLL("fwpuclnt.dll",winmode=0x800)
+    def bind(n,args,ret=U):
+        f=getattr(dll,n);f.argtypes=args;f.restype=ret;return f
+    op=bind("FwpmEngineOpen0",[P,U,P,P,C.POINTER(P)])
+    cl=bind("FwpmEngineClose0",[P])
+    get=bind("FwpmLayerGetByKey0",[P,C.POINTER(GUID),C.POINTER(P)])
+    free=bind("FwpmFreeMemory0",[C.POINTER(P)],None)
+    h=P();rc=op(None,10,None,None,C.byref(h))
+    need(rc==0 and h.value,"engine_open_"+str(rc))
+    out={}
     try:
-        need(line()=="READY","child_ready")
-        result=observe(child,extension)
-        child.stdin.write("STOP\n");child.stdin.flush()
-        need(child.wait(timeout=10)==0,"child_exit")
-        result["child_exit_zero"]=True
-        return result
-    finally:
-        if child.poll() is None:
-            child.kill();child.wait(timeout=5)
-        child.stdin.close()
-        child.stdout.close()
-        t.join(timeout=2)
-        need(not t.is_alive(),"reader_stop")
-
+        for name,(guid,_,__) in LAYERS.items():
+            k=GUID.from_buffer_copy(uuid.UUID(guid).bytes_le);p=P()
+            try:
+                rc=get(h,C.byref(k),C.byref(p));need(rc==0 and p.value,"layer_get_"+name+"_"+str(rc))
+                row=C.cast(p,C.POINTER(Layer)).contents
+                need(bytes(row.key)==bytes(k) and 0<row.layerId<=65535,"layer_identity")
+                out[name]=int(row.layerId)
+            finally:
+                if p.value:free(C.byref(p))
+    finally:need(cl(h)==0,"engine_close")
+    need(len(set(out.values()))==4,"layer_alias")
+    return out
+def matrix(ids):
+    passed=0;rejected=0
+    for i,(name,(_,fam,direction)) in enumerate(LAYERS.items()):
+        for proto in (6,17):
+            ip=ipaddress.ip_address("127.0.0.1" if fam==4 else "::1").packed.hex()
+            v=int(fam==6)
+            exp={"layer":name,"protocol":proto,"local_port":32001,"remote_port":32002,
+                 "filter_id":1000+i,"layer_id":ids[name],"sid_hex":"ab"*40,"app_sha256":"cd"*32,
+                 "start":1000000000,"end":1100000000}
+            row={k:exp[k] for k in ("protocol","local_port","remote_port","filter_id","layer_id","sid_hex","app_sha256")}
+            row.update(flags=REQ,event_type=3,ip_version=v,address_family=v,direction=direction,
+                       local_hex=ip,remote_hex=ip,loopback=True,filetime=1000000001)
+            need(match(row,exp),"positive_"+name);passed+=1
+            bad={"flags":0,"event_type":6,"ip_version":1-v,"address_family":1-v,
+                 "direction":0x3900 if direction==0x3901 else 0x3901,"protocol":17 if proto==6 else 6,
+                 "local_hex":"0"*len(ip),"remote_hex":"0"*len(ip),"loopback":False,
+                 "local_port":32003,"remote_port":32004,"filter_id":2000,"layer_id":65535,
+                 "sid_hex":"ef"*40,"app_sha256":"ef"*32,"filetime":exp["end"]+1}
+            for field,val in bad.items():
+                need(not match(dict(row,**{field:val}),exp),"false_accept_"+field);rejected+=1
+            for field in row:
+                x=dict(row);del x[field];need(not match(x,exp),"missing_"+field);rejected+=1
+            for field in ("protocol","filter_id","layer_id","local_port","remote_port"):
+                need(not match(dict(row,**{field:True}),exp),"type_"+field);rejected+=1
+            for x in (dict(exp,end=exp["start"]),dict(exp,protocol=1),dict(exp,local_port=exp["remote_port"])):
+                need(not match(row,x),"bad_expectation");rejected+=1
+    return {"synthetic_positive":passed,"synthetic_negative":rejected}
+def controls():
+    # New loopback endpoints only; no external destination, no policy manipulation.
+    result={}
+    for family,ip in ((socket.AF_INET,"127.0.0.1"),(socket.AF_INET6,"::1")):
+        for kind in (socket.SOCK_STREAM,socket.SOCK_DGRAM):
+            label=("v4" if family==socket.AF_INET else "v6")+("_tcp" if kind==socket.SOCK_STREAM else "_udp")
+            with socket.socket(family,kind) as server, socket.socket(family,kind) as client:
+                server.settimeout(3);client.settimeout(3)
+                if family==socket.AF_INET6:
+                    server.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+                    client.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+                server.bind((ip,0));client.bind((ip,0))
+                if kind==socket.SOCK_STREAM:
+                    server.listen(1);client.connect(server.getsockname())
+                    with server.accept()[0] as peer:
+                        peer.settimeout(3);client.sendall(b"x");need(peer.recv(1)==b"x","tcp_control")
+                else:
+                    client.sendto(b"x",server.getsockname());data,addr=server.recvfrom(2)
+                    need(data==b"x" and addr[0]==ip and addr[1]==client.getsockname()[1],"udp_control")
+                result[label]=True
+    return result
 if __name__=="__main__":
-    out={"run":RUN,"classification":"HOSTED_SUPERVISED_MODULE_OBSERVATION_NOT_ISOLATION","appcontainer_started":False,
-         "network_isolation_proven":False,"candidate_executed":False,"core_changed":False}
-    try:out.update(supervised());out["status"]="PASS"
-    except Exception as e:out.update(status="HOLD",error_type=type(e).__name__,error=str(e)[:160])
+    out={"run":RUN,"classification":"HOSTED_READONLY_LAYER_AND_SYNTHETIC_MATCHER_NOT_ISOLATION",
+         "policy_changed":False,"appcontainer_started":False,"actual_drop_observed":False,
+         "network_isolation_proven":False,"core_changed":False,"candidate_executed":False}
+    try:
+        ids=live_ids();out["native_layer_ids"]=ids;out.update(matrix(ids))
+        out["positive_loopback_controls"]=controls();out["status"]="PASS"
+    except Exception as e:out.update(status="HOLD",error_type=type(e).__name__,error=str(e)[:180])
     print("PROBE_RESULT "+json.dumps(out,sort_keys=True),flush=True)
     sys.exit(0 if out["status"]=="PASS" else 3)
