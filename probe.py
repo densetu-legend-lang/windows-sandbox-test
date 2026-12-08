@@ -1,6 +1,6 @@
 """Read-only ownership proof for four fresh synthetic loopback endpoints. No policy edits."""
 import ctypes as C, socket, json, subprocess, sys, queue, threading
-RUN="R03_HOSTED_INBOUND_ENDPOINT_OWNERSHIP_20261208_1"
+RUN="R03_HOSTED_INBOUND_ENDPOINT_OWNERSHIP_20261208_REPAIR1"
 U=C.c_uint32
 P=C.c_void_p
 A=C.c_ubyte*16
@@ -81,7 +81,7 @@ def trial():
         s=q.get(timeout=10);need(0<len(s)<2048 and s.endswith("\n"),"child_protocol");return s
     try:
         ports=json.loads(line())
-        need(type(ports) is list and len(ports)==4 and [(a,b) for a,b,_ in ports]==list(SHAPES),"endpoint_set")
+        need(type(ports) is list and len(ports)==4 and [(a,b) for a,b,_ in ports]==[(4,"tcp"),(4,"udp"),(6,"tcp"),(6,"udp")],"endpoint_set")
         need(p.poll() is None,"child_not_live")
         for family,kind,port in ports:
             need(owned_count(family,kind,p.pid,port)==1,"endpoint_not_exact")
