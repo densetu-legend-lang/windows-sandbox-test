@@ -1,6 +1,6 @@
 """Synthetic ordinary Windows protected directory creation only; no existing ACL edits."""
 import os,sys,tempfile,pathlib,subprocess,json,ctypes as C
-RUN='R03_HOSTED_PROTECTED_CREATE_DESCRIPTOR_20261208'
+RUN='R03_HOSTED_PROTECTED_DACL_LOW_LABEL_CREATE_20261208'
 def need(ok,name):
     if not ok:raise RuntimeError(name)
 class Native:
@@ -17,15 +17,45 @@ class Native:
             _fields_=[('nLength',D),('lpSecurityDescriptor',P),('bInheritHandle',B)]
         self.SA=SA
         self.create=bind(self.k,'CreateDirectoryW',[C.c_wchar_p,C.POINTER(SA)])
-    def query(self,p):
-        d=C.c_void_p();sd=C.c_void_p()
-        need(self.get(str(p),1,4,None,None,C.byref(d),None,C.byref(sd))==0,'read_dacl')
+        self.to_string=bind(self.a,'ConvertSecurityDescriptorToStringSecurityDescriptorW',[P,D,D,C.POINTER(P),P])
+        self.from_string=bind(self.a,'ConvertStringSecurityDescriptorToSecurityDescriptorW',[C.c_wchar_p,D,C.POINTER(P),P])
+    def root_with_low_label(self,root):
+        sd,_=self.query(root,dacl_only=True)
+        text=C.c_void_p();new=C.c_void_p()
+        try:
+            need(self.to_string(sd,1,4,C.byref(text),None),'dacl_to_sddl')
+            sddl=C.wstring_at(text)
+            need(sddl.startswith('D:P') and 'S:' not in sddl,'root_sddl')
+            need(self.from_string(sddl+'S:(ML;OICI;NW;;;LW)',1,C.byref(new),None),'low_sddl')
+            p=root/'low-root'
+            sa=self.SA(C.sizeof(self.SA),new,0)
+            need(self.create(str(p),C.byref(sa)),'low_root_create_'+str(C.get_last_error()))
+            return p
+        finally:
+            if text.value:self.free(text)
+            if new.value:self.free(new)
+            self.free(sd)
+
+    def query(self,p,dacl_only=False):
+        d=C.c_void_p();s=C.c_void_p();sd=C.c_void_p()
+        need(self.get(str(p),1,4 if dacl_only else 20,None,None,C.byref(d),None if dacl_only else C.byref(s),C.byref(sd))==0,'read_dacl_label')
         try:
             ctl=C.c_uint16();rev=C.c_uint32()
             need(self.ctl(sd,C.byref(ctl),C.byref(rev)) and d.value,'read_control')
             n=int.from_bytes(C.string_at(d,8)[2:4],'little')
             need(8<=n<=65535,'acl_length')
-            return sd,(bool(ctl.value&0x1000),C.string_at(d,n))
+            label=None
+            if not dacl_only:
+                need(s.value,'missing_low_label')
+                ln=int.from_bytes(C.string_at(s,8)[2:4],'little');need(8<=ln<=65535,'label_length')
+                label=C.string_at(s,ln)
+                st=C.c_void_p()
+                try:
+                    need(self.to_string(sd,1,16,C.byref(st),None),'label_sddl')
+                    need(';;;LW)' in C.wstring_at(st),'label_not_low')
+                finally:
+                    if st.value:self.free(st)
+            return sd,(bool(ctl.value&0x1000),C.string_at(d,n),label)
         except BaseException:
             self.free(sd);raise
     def signature(self,p):
@@ -60,7 +90,7 @@ def main():
     need(all(os.environ.get(k)==v for k,v in {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Windows','GITHUB_RUN_ATTEMPT':'1','GITHUB_EVENT_NAME':'push'}.items()),'HOSTED_FIRST_PUSH_ONLY')
     checks={};native=Native()
     with tempfile.TemporaryDirectory(prefix='r03-protected-create-') as d:
-        root=pathlib.Path(d);fs=filesystem(root);need(fs['filesystem']=='NTFS','NTFS_ONLY')
+        outer=pathlib.Path(d);fs=filesystem(outer);need(fs['filesystem']=='NTFS','NTFS_ONLY');root=native.root_with_low_label(outer)
         parent=native.signature(root);need(parent[0],'parent_protected')
         def use(p):
             f=p/'synthetic.bin'
@@ -84,8 +114,8 @@ def main():
         else:raise RuntimeError('outside_accepted')
         checks['outside_rejected']=True
         need(native.signature(root)==parent,'parent_changed');checks['parent_unchanged']=True
-        need(not list(root.iterdir()),'residual');checks['no_residual']=True
-    return {'run':RUN,'status':'PASS','python':sys.version.split()[0],'checks':checks,'scratch_fs':fs,'workspace_fs':filesystem(pathlib.Path.cwd()),'classification':'HOSTED_ORDINARY_WINDOWS_PROTECTED_DACL_CREATE_NOT_APPCONTAINER','appcontainer_started':False,'low_label_verified':False,'existing_acl_changed':False,'candidate_executed':False,'core_changed':False}
+        need(not list(root.iterdir()),'residual');root.rmdir();need(not list(outer.iterdir()),'outer_residual');checks['no_residual']=True
+    return {'run':RUN,'status':'PASS','python':sys.version.split()[0],'checks':checks,'scratch_fs':fs,'workspace_fs':filesystem(pathlib.Path.cwd()),'classification':'HOSTED_ORDINARY_WINDOWS_PROTECTED_DACL_LOW_LABEL_CREATE_NOT_APPCONTAINER','appcontainer_started':False,'low_label_verified':True,'existing_acl_changed':False,'candidate_executed':False,'core_changed':False}
 # Select an existing hosted tool-cache interpreter only. Never install or download.
 if os.name=='nt' and sys.version_info<(3,13) and os.environ.get('R03_HOSTED_REEXEC')!='1':
     if not all(os.environ.get(k)==v for k,v in {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Windows','GITHUB_RUN_ATTEMPT':'1','GITHUB_EVENT_NAME':'push'}.items()):
