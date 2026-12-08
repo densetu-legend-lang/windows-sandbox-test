@@ -1,27 +1,52 @@
-"""Synthetic ordinary Windows directory inheritance observation only; no ACL edits."""
+"""Synthetic ordinary Windows protected directory creation only; no existing ACL edits."""
 import os,sys,tempfile,pathlib,subprocess,json,ctypes as C
-RUN='R03_HOSTED_NATIVE_ACL_FS_DIRECTORY_20261208'
+RUN='R03_HOSTED_PROTECTED_CREATE_DESCRIPTOR_20261208'
 def need(ok,name):
     if not ok:raise RuntimeError(name)
-def acl(p):
-    a=C.WinDLL('advapi32.dll',use_last_error=True);k=C.WinDLL('kernel32.dll',use_last_error=True)
-    P=C.c_void_p;D=C.c_uint32;B=C.c_int32
-    a.GetNamedSecurityInfoW.argtypes=[C.c_wchar_p,D,D,P,P,C.POINTER(P),P,C.POINTER(P)];a.GetNamedSecurityInfoW.restype=D
-    a.GetSecurityDescriptorControl.argtypes=[P,C.POINTER(C.c_uint16),C.POINTER(D)];a.GetSecurityDescriptorControl.restype=B
-    a.GetAce.argtypes=[P,D,C.POINTER(P)];a.GetAce.restype=B
-    k.LocalFree.argtypes=[P];k.LocalFree.restype=P
-    d=P();sd=P()
-    need(a.GetNamedSecurityInfoW(str(p),1,4,None,None,C.byref(d),None,C.byref(sd))==0,'read_dacl')
-    try:
-        ctl=C.c_uint16();rev=D()
-        need(a.GetSecurityDescriptorControl(sd,C.byref(ctl),C.byref(rev)) and d.value,'read_control')
-        header=C.string_at(d,8);count=int.from_bytes(header[4:6],'little');need(count<128,'ace_count')
-        inherited=0
-        for i in range(count):
-            ace=P();need(a.GetAce(d,i,C.byref(ace)),'read_ace')
-            inherited+=bool(C.string_at(ace,2)[1]&16)
-        return {'protected':bool(ctl.value&0x1000),'inherited':inherited,'explicit':count-inherited}
-    finally:k.LocalFree(sd)
+class Native:
+    def __init__(self):
+        P=C.c_void_p;D=C.c_uint32;B=C.c_int32
+        self.a=C.WinDLL('advapi32.dll',use_last_error=True)
+        self.k=C.WinDLL('kernel32.dll',use_last_error=True)
+        def bind(lib,n,args,ret=B):
+            f=getattr(lib,n);f.argtypes=args;f.restype=ret;return f
+        self.get=bind(self.a,'GetNamedSecurityInfoW',[C.c_wchar_p,D,D,P,P,C.POINTER(P),P,C.POINTER(P)],D)
+        self.ctl=bind(self.a,'GetSecurityDescriptorControl',[P,C.POINTER(C.c_uint16),C.POINTER(D)])
+        self.free=bind(self.k,'LocalFree',[P],P)
+        class SA(C.Structure):
+            _fields_=[('nLength',D),('lpSecurityDescriptor',P),('bInheritHandle',B)]
+        self.SA=SA
+        self.create=bind(self.k,'CreateDirectoryW',[C.c_wchar_p,C.POINTER(SA)])
+    def query(self,p):
+        d=C.c_void_p();sd=C.c_void_p()
+        need(self.get(str(p),1,4,None,None,C.byref(d),None,C.byref(sd))==0,'read_dacl')
+        try:
+            ctl=C.c_uint16();rev=C.c_uint32()
+            need(self.ctl(sd,C.byref(ctl),C.byref(rev)) and d.value,'read_control')
+            n=int.from_bytes(C.string_at(d,8)[2:4],'little')
+            need(8<=n<=65535,'acl_length')
+            return sd,(bool(ctl.value&0x1000),C.string_at(d,n))
+        except BaseException:
+            self.free(sd);raise
+    def signature(self,p):
+        sd,sig=self.query(p)
+        self.free(sd);return sig
+    def child(self,parent,name):
+        need(name in ('proof','nested','repeat','collision') and parent.is_dir() and not parent.is_symlink(),'synthetic_scope')
+        p=parent/name
+        sd,sig=self.query(parent)
+        try:
+            need(sig[0],'parent_protection_required')
+            sa=self.SA(C.sizeof(self.SA),sd,0)
+            C.set_last_error(0)
+            ok=self.create(str(p),C.byref(sa))
+            err=C.get_last_error()
+            if not ok:
+                need(err==183,'native_create_'+str(err))
+                return None
+            need(self.signature(p)==sig,'protected_dacl_exact')
+            return p
+        finally:self.free(sd)
 def filesystem(p):
     k=C.WinDLL('kernel32.dll',use_last_error=True);D=C.c_uint32;P=C.c_void_p
     k.GetVolumePathNameW.argtypes=[C.c_wchar_p,C.c_wchar_p,D];k.GetVolumePathNameW.restype=C.c_int32
@@ -33,26 +58,34 @@ def filesystem(p):
 def main():
     need(os.name=='nt' and sys.version_info>=(3,13),'WINDOWS_PYTHON_313_PLUS_REQUIRED')
     need(all(os.environ.get(k)==v for k,v in {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Windows','GITHUB_RUN_ATTEMPT':'1','GITHUB_EVENT_NAME':'push'}.items()),'HOSTED_FIRST_PUSH_ONLY')
-    with tempfile.TemporaryDirectory(prefix='r03-synthetic-inherit-') as d:
-        root=pathlib.Path(d);fs=filesystem(root);parent=acl(root)
-        rows={}
-        for name,mode in [('explicit_700',0o700),('default_inheritance',0o777)]:
-            p=root/name;p.mkdir(mode=mode,exist_ok=False)
-            try:
-                rows[name]=acl(p)
-                f=p/'synthetic.bin'
-                with f.open('xb') as o:o.write(b'R03_SYNTHETIC')
-                need(f.read_bytes()==b'R03_SYNTHETIC','readback')
-                f.unlink();need(not list(p.iterdir()),'empty')
-            finally:p.rmdir()
-        with tempfile.TemporaryDirectory(dir=root,prefix='standard-') as p:
-            rows['standard_tempfile']=acl(pathlib.Path(p))
-        need(not list(root.iterdir()),'residue')
-        need(parent['protected'] and parent['explicit']>0,'parent_acl')
-        need(rows['explicit_700']['protected'] and rows['explicit_700']['inherited']==0,'mode700_behavior')
-        need(rows['standard_tempfile']['protected'] and rows['standard_tempfile']['inherited']==0,'tempfile_behavior')
-        need(not rows['default_inheritance']['protected'] and rows['default_inheritance']['inherited']>0,'default_inheritance_behavior')
-    return {'run':RUN,'status':'PASS','python':sys.version.split()[0],'checks':rows,'parent':parent,'scratch_fs':fs,'workspace_fs':filesystem(pathlib.Path.cwd()),'classification':'HOSTED_ORDINARY_WINDOWS_INHERITANCE_NOT_APPCONTAINER','acl_mutated':False,'candidate_executed':False,'core_changed':False}
+    checks={};native=Native()
+    with tempfile.TemporaryDirectory(prefix='r03-protected-create-') as d:
+        root=pathlib.Path(d);fs=filesystem(root);need(fs['filesystem']=='NTFS','NTFS_ONLY')
+        parent=native.signature(root);need(parent[0],'parent_protected')
+        def use(p):
+            f=p/'synthetic.bin'
+            with f.open('xb') as o:o.write(b'R03_SYNTHETIC')
+            need(f.read_bytes()==b'R03_SYNTHETIC','readback')
+            f.unlink();need(not list(p.iterdir()),'empty')
+        proof=native.child(root,'proof');need(proof is not None,'proof_create')
+        use(proof);checks['write_read_retire']=True
+        nested=native.child(proof,'nested');need(nested is not None,'nested_create')
+        use(nested);nested.rmdir();proof.rmdir();checks['nested_exact_protection']=True
+        for _ in range(32):
+            p=native.child(root,'repeat');need(p is not None,'repeat_create')
+            use(p);p.rmdir()
+        checks['32_successive_scopes']=True
+        p=native.child(root,'collision');need(p is not None,'collision_initial')
+        marker=p/'keep.bin';marker.write_bytes(b'keep')
+        need(native.child(root,'collision') is None and marker.read_bytes()==b'keep','collision_no_overwrite')
+        marker.unlink();p.rmdir();checks['collision_rejected']=True
+        try:native.child(root,'../outside')
+        except RuntimeError as e:need(str(e)=='synthetic_scope','unexpected_rejection')
+        else:raise RuntimeError('outside_accepted')
+        checks['outside_rejected']=True
+        need(native.signature(root)==parent,'parent_changed');checks['parent_unchanged']=True
+        need(not list(root.iterdir()),'residual');checks['no_residual']=True
+    return {'run':RUN,'status':'PASS','python':sys.version.split()[0],'checks':checks,'scratch_fs':fs,'workspace_fs':filesystem(pathlib.Path.cwd()),'classification':'HOSTED_ORDINARY_WINDOWS_PROTECTED_DACL_CREATE_NOT_APPCONTAINER','appcontainer_started':False,'low_label_verified':False,'existing_acl_changed':False,'candidate_executed':False,'core_changed':False}
 # Select an existing hosted tool-cache interpreter only. Never install or download.
 if os.name=='nt' and sys.version_info<(3,13) and os.environ.get('R03_HOSTED_REEXEC')!='1':
     if not all(os.environ.get(k)==v for k,v in {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Windows','GITHUB_RUN_ATTEMPT':'1','GITHUB_EVENT_NAME':'push'}.items()):
