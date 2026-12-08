@@ -1,7 +1,7 @@
 """Synthetic WFP evidence classifier and read-only layer lookup, no policy changes."""
 import ctypes as C
-import ipaddress, json, re, socket, sys, uuid
-RUN="R03_HOSTED_WFP_LAYER_AND_EVIDENCE_MATRIX_20261208_1"
+import ipaddress, json, re, socket, sys, uuid, base64, zlib, hashlib, pathlib, tempfile, subprocess
+RUN="R03_HOSTED_IPV6_FIXED_HELPER_AND_HEADER_CONTRACT_20261208_1"
 LAYERS={
  "CONNECT_V4":("c38d57d1-05a7-4c33-904f-7fbceee60e82",4,0x3901),
  "CONNECT_V6":("4a72393b-319f-44bc-84c3-ba54dcb3b6b4",6,0x3901),
@@ -20,7 +20,7 @@ def match(row,exp):
         _,family,direction=LAYERS[exp["layer"]]
         v=0 if family==4 else 1
         ip=ipaddress.ip_address("127.0.0.1" if family==4 else "::1").packed.hex()
-        exact={"event_type":3,"ip_version":v,"address_family":v,
+        exact={"event_type":3,"ip_version":v,
             "protocol":exp["protocol"],"direction":direction,
             "local_hex":ip,"remote_hex":ip,"loopback":True,
             "local_port":exp["local_port"],"remote_port":exp["remote_port"],
@@ -82,10 +82,10 @@ def matrix(ids):
                  "filter_id":1000+i,"layer_id":ids[name],"sid_hex":"ab"*40,"app_sha256":"cd"*32,
                  "start":1000000000,"end":1100000000}
             row={k:exp[k] for k in ("protocol","local_port","remote_port","filter_id","layer_id","sid_hex","app_sha256")}
-            row.update(flags=REQ,event_type=3,ip_version=v,address_family=v,direction=direction,
+            row.update(flags=REQ,event_type=3,ip_version=v,direction=direction,
                        local_hex=ip,remote_hex=ip,loopback=True,filetime=1000000001)
             need(match(row,exp),"positive_"+name);passed+=1
-            bad={"flags":0,"event_type":6,"ip_version":1-v,"address_family":1-v,
+            bad={"flags":0,"event_type":6,"ip_version":1-v,
                  "direction":0x3900 if direction==0x3901 else 0x3901,"protocol":17 if proto==6 else 6,
                  "local_hex":"0"*len(ip),"remote_hex":"0"*len(ip),"loopback":False,
                  "local_port":32003,"remote_port":32004,"filter_id":2000,"layer_id":65535,
@@ -120,13 +120,39 @@ def controls():
                     need(data==b"x" and addr[0]==ip and addr[1]==client.getsockname()[1],"udp_control")
                 result[label]=True
     return result
+
+def fixed_helper():
+    raw=zlib.decompress(base64.b64decode("eNrtVm9sU1UUv32U8a/bnchzERf3tjxDMMtCAZNBtth2XXhAYQtbHBAJK+0rLnbtfH2NMyG68Vpcg00w4J/EETAY9YMhGsF1c66dJBsoJGNBIkEB/SLNNM4P6krinuf+qdvAKMYvxnCS9px7zrnnd+455773tuzsRBaEkBXNJQf6e+qEX1HZQBE6tehCecriuVDe/FRbROrQwns1b7vk84ZCYV3ao0paNCS1hSR3Q5PUHvarVTJCjfUI+Q8IaNf8q+F8vElUgZYIRQgVzEqomP8gJUt+LTAXQnmOVs3smYdau/Ob8uzO9RwRlUoI1dzFmRH4laK7py/Bv+sv7FW62qkDPzOfJ1RwZzMgRGuV5vfqXoQeFZiC+iy+o2cOdI/u0T+gJ1qalO7vMzB1pjgG86fEMzh2FG5awKiuiNoVIyMEgKpwWYz6476FRGfkKvRH4ueik9lniO8c+6/D102E9ALiN/EjxJFwfDN4wXr6UMDoFCQl6RD0n3FfceKiMTxivxowcr9odfarzhS5BXPwnMZNC95vs5DI4+6k7Q1XsnSTcWYM9zUKBMCZuOg0hscCTiO3WBsngfD+aySIcQtgL4GUPAhnM7tzFvjH+z+lOTYKDNmkyOvspjNF7hUuA7ypBTjWi/J4aVeyZpMxOubCfcscHGyjmZmFp2mB+Hi0XUnkki8SpFoCpO1ad0XfoSSPyBm4qIF+QTDFlzFCCbdcGc9EN3UNUoMQ3QHSMJUa+ksAdYA85Jwp8hQwxXcwqdqUGXUPXT9sRWlH4TyUPQ8e/Q3UXgL22mMHLKif/GHX2e7h4yCY4nQRMReDuX8L9fwBFEpiZNQt1xAA4BJ5gHiSHrlGSQwPrKSoD1HflbANpiB+ixShJYNXumUHvs8tewKwzVECcaZ6/LKrxy3XjbjlFouSbJYdSuInZ6qU7v+giO3/ggGtJVpSiSMUEBTga4onuNdnoDX2gVe6keDFL9PmDVLvEhwfJcqPYvKrwNe7ZReOn+aa15imDsdPkBCD8nt0/uKvcHsvsys4/hVI9nMBXOYmRTirGDmMY59TtyPWozQ7xbK+2bpR/4YmkT1Fz3GlEIZHMed3NSxF3TlS4XTZ5fvRxFpTHOImhwvnTdfPFqOJB+Fc3HQD1tz0AgTAril67N5Ccmz94aFjHxeiNHrMBkAdbItllPnjumlTbGZ+paa4jQc8Dht4wMcBFgImcqa4DKz2zIQtTSYCZgXjw5lYRj8Mha+28IJXA/LA8wFrlynWFrKqfz3T21bS2yDpbWsJ6tkn7+l5UvZBY5+ljW2d1dibNoTSGxCNEKsygcTTNjbTtWtWkNq/RVoek8llsjDxfcREJXFKzgiMp8gabD3sVQ7lZ7ICkSRPkm3yJF+icezn7OOmmCTQHg794bRpPtdsitU2VhnpzQX5yqRXLELZQ9MkteXcegNuTr4RywtQVgMrbSss8m2FANmdoIciVCI2tqusNDMQeFoeuZLU0TTJTVlQTAry3RKSUFRJb2VDvMqK4w9AmIPslm+FoaTPFVq0FHHC9VPKOlYBEMFO6wNi9tpvJGl1CUs6A+fgye0+uRhlPwErvelpdtOnukdbif5d0J//N0ROm/8GK77t3bBdmpGXVrBvmY5ZujLQTUp//l7ZXs54oPy2b0a+PsD565y/zflJzgc5H+H8Euffcj7J+S3OF1b8t/ARqu9s0xu1sE+NRGC1QdXrwu3t3pDf0xZSW0DT0uSsC6reULQDsRW4eLwRvV7TwhrTNOleTWf2PW0hP+G+YDiiRsK+p1Xy1egLh0Kqj0h7VZ1oQ952dWYV7iAm1Bb26cE/9kTUINsC0myvvMPm+m1b6z1rVlf5g0FIYvVuLt6j/yP9DmGNp0c=",validate=True))
+    digest=hashlib.sha256(raw).hexdigest()
+    need(len(raw)==3584 and digest=="2e317309db0d61b558917b9d5ab66db2ec408f1e0795db7ecd26e161dcd38769","helper_sha")
+    with tempfile.TemporaryDirectory(prefix="synthetic-ipv6-helper-") as td:
+        p=pathlib.Path(td)/"probe.exe";p.write_bytes(raw)
+        need(hashlib.sha256(p.read_bytes()).hexdigest()==digest,"helper_readback")
+        for args in ([],["0","1"],["1","1"],["1","2","3"],["::1","2"]):
+            x=subprocess.run([str(p),*args],timeout=5,capture_output=True)
+            need(x.returncode==79,"invalid_argument")
+        with socket.socket(socket.AF_INET6,socket.SOCK_STREAM) as listener, socket.socket(socket.AF_INET6,socket.SOCK_STREAM) as reserve:
+            for sock in (listener,reserve):
+                sock.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+                sock.bind(("::1",0));sock.settimeout(3)
+            listener.listen(1);port=listener.getsockname()[1];src=reserve.getsockname()[1]
+            reserve.close()
+            x=subprocess.run([str(p),str(port),str(src)],timeout=5,capture_output=True)
+            need(x.returncode==71,"helper_connect_"+str(x.returncode))
+            with listener.accept()[0] as c:
+                peer=c.getpeername()
+                need(peer[0]=="::1" and peer[1]==src,"source_tuple")
+        need(hashlib.sha256(p.read_bytes()).hexdigest()==digest,"helper_unchanged")
+    need(not pathlib.Path(td).exists(),"helper_scratch_removed")
+    return {"helper_sha256":digest,"invalid_args_rejected":5,"exact_ipv6_source_tuple":True,"child_exit":71,"scratch_removed":True}
+
 if __name__=="__main__":
-    out={"run":RUN,"classification":"HOSTED_READONLY_LAYER_AND_SYNTHETIC_MATCHER_NOT_ISOLATION",
+    out={"run":RUN,"classification":"HOSTED_FIXED_HELPER_AND_CORRECTED_HEADER_CONTRACT_NOT_ISOLATION",
          "policy_changed":False,"appcontainer_started":False,"actual_drop_observed":False,
          "network_isolation_proven":False,"core_changed":False,"candidate_executed":False}
     try:
         ids=live_ids();out["native_layer_ids"]=ids;out.update(matrix(ids))
-        out["positive_loopback_controls"]=controls();out["status"]="PASS"
+        out["fixed_helper"]=fixed_helper();out["status"]="PASS"
     except Exception as e:out.update(status="HOLD",error_type=type(e).__name__,error=str(e)[:180])
     print("PROBE_RESULT "+json.dumps(out,sort_keys=True),flush=True)
     sys.exit(0 if out["status"]=="PASS" else 3)
