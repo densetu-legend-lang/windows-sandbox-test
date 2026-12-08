@@ -1,63 +1,71 @@
-"""Synthetic Windows environment rebind regression only; no AppContainer, project, provider, disk or policy operations."""
-import json,os,pathlib,sys,tempfile,subprocess
-RUN="R03_HOSTED_SCRATCH_ENV_NO_FALLBACK_20261208_1"
+"""Hosted synthetic Windows only. No AppContainer, project source, provider, policy, or real data."""
+import json,os,pathlib,sys,tempfile,subprocess,hashlib
+RUN="R03_HOSTED_DUAL_TEMP_EXPLICIT_SCRATCH_20261208_1"
 KEYS=('TEMP','TMP','HOME','USERPROFILE','LOCALAPPDATA','APPDATA')
 def need(ok,label):
     if not ok:raise RuntimeError(label)
 def bind_scratch_environment(scratch):
+    # Caller has already checked the exact BOUND_RUN cwd, native root metadata,
+    # restricted token access and read/write denial on non-scratch canaries.
     need(pathlib.Path.cwd()==scratch and scratch.is_absolute(),'scratch_cwd')
     need(not any(k.upper().startswith(('OPENAI','ANTHROPIC','GITHUB','GIT_')) for k in os.environ),'ambient_env')
-    need(any(os.environ.get(k) and pathlib.Path(os.environ[k])==scratch for k in ('TEMP','TMP')),'scratch_temp_before')
     need(tempfile.tempdir is None or pathlib.Path(tempfile.tempdir)==scratch,'scratch_temp_cache')
+    need(not list(scratch.iterdir()),'scratch_not_empty_before_bind')
+    # Never trust or probe paths from incoming TEMP/TMP, even when both differ.
     changed=[k for k in KEYS if k not in os.environ or pathlib.Path(os.environ[k])!=scratch]
     for k in KEYS:os.environ[k]=str(scratch)
     tempfile.tempdir=str(scratch)
     need(all(pathlib.Path(os.environ[k])==scratch for k in KEYS),'scratch_environment')
     need(pathlib.Path(tempfile.gettempdir())==scratch,'scratch_temp_after')
+    # Explicit dir argument: no fallback search. Confirm actual scratch use and retirement.
+    with tempfile.TemporaryDirectory(dir=str(scratch),prefix='r03-env-proof-') as d:
+        proof=pathlib.Path(d)
+        need(proof.parent==scratch and proof.is_dir(),'scratch_positive_path')
+        with (proof/'synthetic.bin').open('xb') as out:out.write(b'R03_SYNTHETIC_ENV_PROOF')
+        need((proof/'synthetic.bin').read_bytes()==b'R03_SYNTHETIC_ENV_PROOF','scratch_positive_readback')
+    need(not list(scratch.iterdir()),'scratch_positive_retire')
     return changed
+
 def child():
     s=pathlib.Path.cwd()
-    before=dict(os.environ)
     if os.environ.get('SYNTHETIC_CACHE_OTHER'):tempfile.tempdir=str(s.parent/'other')
-    before_cache=tempfile.tempdir
+    before=dict(os.environ);before_cache=tempfile.tempdir
     try:
         changed=bind_scratch_environment(s)
-        with tempfile.TemporaryDirectory() as td:
-            p=pathlib.Path(td)
-            need(p.parent==s,'temp_parent')
-            (p/'synthetic.txt').write_text('synthetic',encoding='ascii')
-        need(not list(s.iterdir()),'scratch_empty')
-        need(all(before.get(k)==v for k,v in os.environ.items() if k not in KEYS),'non_scope_modified')
-        print(json.dumps({'status':'PASS','changed':changed,'temp_in_scratch':True}),flush=True)
+        need(not list(s.iterdir()),'residual')
+        print(json.dumps({'status':'PASS','changed':changed}),flush=True)
     except RuntimeError as e:
         need(dict(os.environ)==before and tempfile.tempdir==before_cache,'mutation_on_reject')
         print(json.dumps({'status':'HOLD','reason':str(e)}),flush=True)
 def main():
     need(os.name=='nt' and all(os.environ.get(k)==v for k,v in {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Windows','GITHUB_RUN_ATTEMPT':'1','GITHUB_EVENT_NAME':'push'}.items()),'HOSTED_FIRST_PUSH_ONLY')
-    with tempfile.TemporaryDirectory(prefix='synthetic-scratch-env-') as td:
-        root=pathlib.Path(td);scratch=root/'scratch';scratch.mkdir();other=root/'other';other.mkdir()
-        def probe(changes,missing=()):
-            system=os.environ['SystemRoot']
-            env={'SystemRoot':system,'WINDIR':system,'PATH':str(pathlib.Path(system)/'System32'),**{k:str(scratch) for k in KEYS}}
+    with tempfile.TemporaryDirectory(prefix='synthetic-env-dual-') as td:
+        root=pathlib.Path(td);s=root/'scratch';s.mkdir();other=root/'other';other.mkdir()
+        def probe(changes,missing=(),dirty=False):
+            system=os.environ['SystemRoot'];env={'SystemRoot':system,'WINDIR':system,'PATH':str(pathlib.Path(system)/'System32'),**{k:str(s) for k in KEYS}}
             env.update(changes)
             for k in missing:env.pop(k)
-            p=subprocess.run([sys.executable,'-I','-B','-S',str(pathlib.Path(__file__).resolve()),'--child'],cwd=scratch,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=12)
-            need(p.returncode==0 and len(p.stdout)<=4096 and not p.stderr,'child_protocol')
-            return json.loads(p.stdout)
-        cases=[]
-        cases.append(('same',probe({}),{'status':'PASS','changed':[],'temp_in_scratch':True}))
-        for k in KEYS[2:]:
-            cases.append((k,probe({k:str(other)}),{'status':'PASS','changed':[k],'temp_in_scratch':True}))
-        cases.append(('profile_four',probe({k:str(other) for k in KEYS[2:]}),{'status':'PASS','changed':list(KEYS[2:]),'temp_in_scratch':True}))
-        cases.append(('missing_profile',probe({},('LOCALAPPDATA','APPDATA')),{'status':'PASS','changed':['LOCALAPPDATA','APPDATA'],'temp_in_scratch':True}))
-        cases.append(('tmp_only',probe({'TMP':str(other)}),{'status':'PASS','changed':['TMP'],'temp_in_scratch':True}))
-        cases.append(('temp_outside',probe({'TEMP':str(other),'TMP':str(other)}),{'status':'HOLD','reason':'scratch_temp_before'}))
-        cases.append(('ambient_marker',probe({'GIT_SYNTHETIC':'1'}),{'status':'HOLD','reason':'ambient_env'}))
-        cases.append(('cache_outside',probe({'SYNTHETIC_CACHE_OTHER':'1'}),{'status':'HOLD','reason':'scratch_temp_cache'}))
-        # Child must reject before any mutation for invalid temp or ambient input.
+            if dirty:(s/'existing.bin').write_bytes(b'keep')
+            try:
+                p=subprocess.run([sys.executable,'-I','-B','-S',str(pathlib.Path(__file__).resolve()),'--child'],cwd=s,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=12)
+                need(p.returncode==0 and len(p.stdout)<=4096 and not p.stderr,'child_protocol')
+                if dirty:need((s/'existing.bin').read_bytes()==b'keep','existing_changed')
+                else:need(not list(s.iterdir()),'scratch_residue')
+                need(not list(other.iterdir()),'other_changed')
+                return json.loads(p.stdout)
+            finally:
+                if dirty:(s/'existing.bin').unlink()
+        cases=[
+            ('both_changed',probe({'TEMP':str(other),'TMP':str(other)}),{'status':'PASS','changed':['TEMP','TMP']}),
+            ('both_missing',probe({},('TEMP','TMP')),{'status':'PASS','changed':['TEMP','TMP']}),
+            ('all_changed',probe({k:str(other) for k in KEYS}),{'status':'PASS','changed':list(KEYS)}),
+            ('all_missing',probe({},KEYS),{'status':'PASS','changed':list(KEYS)}),
+            ('mixed',probe({'TEMP':str(other),'HOME':str(other)},('TMP','APPDATA')),{'status':'PASS','changed':['TEMP','TMP','HOME','APPDATA']}),
+            ('nonempty',probe({},dirty=True),{'status':'HOLD','reason':'scratch_not_empty_before_bind'}),
+            ('cache_outside_with_dual_mismatch',probe({'TEMP':str(other),'TMP':str(other),'SYNTHETIC_CACHE_OTHER':'1'}),{'status':'HOLD','reason':'scratch_temp_cache'}),
+            ('ambient_with_dual_mismatch',probe({'TEMP':str(other),'TMP':str(other),'GIT_SYNTHETIC':'1'}),{'status':'HOLD','reason':'ambient_env'})]
         for label,got,want in cases:need(got==want,'case_'+label+':'+str(got))
-        need(not list(other.iterdir()) and not list(scratch.iterdir()),'residue')
-    return {'run':RUN,'status':'PASS','classification':'HOSTED_SYNTHETIC_ENV_NO_FALLBACK_NOT_APPCONTAINER','checks':{label:got for label,got,_ in cases},'appcontainer_started':False,'core_changed':False,'candidate_executed':False,'network_isolation_proven':False}
+    return {'run':RUN,'status':'PASS','classification':'HOSTED_EXPLICIT_SCRATCH_SYNTHETIC_NOT_APPCONTAINER','checks':{label:got for label,got,_ in cases},'appcontainer_started':False,'candidate_executed':False,'core_changed':False,'network_isolation_proven':False}
 if __name__=='__main__':
     if sys.argv[1:]==['--child']:child()
     else:
