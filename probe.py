@@ -1,22 +1,40 @@
 """Synthetic ordinary Windows directory inheritance observation only; no ACL edits."""
-import os,sys,tempfile,pathlib,subprocess,json
-RUN='R03_HOSTED_INSTALLED_PYTHON_DIRECTORY_INHERITANCE_20261208'
+import os,sys,tempfile,pathlib,subprocess,json,ctypes as C
+RUN='R03_HOSTED_NATIVE_ACL_FS_DIRECTORY_20261208'
 def need(ok,name):
     if not ok:raise RuntimeError(name)
 def acl(p):
-    cmd="$ErrorActionPreference='Stop';$a=Get-Acl -LiteralPath $env:R03_SYNTHETIC_PATH; [ordered]@{protected=$a.AreAccessRulesProtected;inherited=@($a.Access | Where-Object IsInherited).Count;explicit=@($a.Access | Where-Object { -not $_.IsInherited }).Count}|ConvertTo-Json -Compress"
-    # Child environment is limited to system essentials and synthetic path.
-    env={k:os.environ[k] for k in ('SystemRoot','WINDIR','PATH','TEMP','TMP') if k in os.environ}
-    env['R03_SYNTHETIC_PATH']=str(p)
-    shell=pathlib.Path(os.environ['SystemRoot'])/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
-    r=subprocess.run([str(shell),'-NoProfile','-NonInteractive','-Command',cmd],env=env,capture_output=True,timeout=20)
-    need(r.returncode==0 and len(r.stdout)<4096,'acl_read')
-    return json.loads(r.stdout)
+    a=C.WinDLL('advapi32.dll',use_last_error=True);k=C.WinDLL('kernel32.dll',use_last_error=True)
+    P=C.c_void_p;D=C.c_uint32;B=C.c_int32
+    a.GetNamedSecurityInfoW.argtypes=[C.c_wchar_p,D,D,P,P,C.POINTER(P),P,C.POINTER(P)];a.GetNamedSecurityInfoW.restype=D
+    a.GetSecurityDescriptorControl.argtypes=[P,C.POINTER(C.c_uint16),C.POINTER(D)];a.GetSecurityDescriptorControl.restype=B
+    a.GetAce.argtypes=[P,D,C.POINTER(P)];a.GetAce.restype=B
+    k.LocalFree.argtypes=[P];k.LocalFree.restype=P
+    d=P();sd=P()
+    need(a.GetNamedSecurityInfoW(str(p),1,4,None,None,C.byref(d),None,C.byref(sd))==0,'read_dacl')
+    try:
+        ctl=C.c_uint16();rev=D()
+        need(a.GetSecurityDescriptorControl(sd,C.byref(ctl),C.byref(rev)) and d.value,'read_control')
+        header=C.string_at(d,8);count=int.from_bytes(header[4:6],'little');need(count<128,'ace_count')
+        inherited=0
+        for i in range(count):
+            ace=P();need(a.GetAce(d,i,C.byref(ace)),'read_ace')
+            inherited+=bool(C.string_at(ace,2)[1]&16)
+        return {'protected':bool(ctl.value&0x1000),'inherited':inherited,'explicit':count-inherited}
+    finally:k.LocalFree(sd)
+def filesystem(p):
+    k=C.WinDLL('kernel32.dll',use_last_error=True);D=C.c_uint32;P=C.c_void_p
+    k.GetVolumePathNameW.argtypes=[C.c_wchar_p,C.c_wchar_p,D];k.GetVolumePathNameW.restype=C.c_int32
+    k.GetVolumeInformationW.argtypes=[C.c_wchar_p,C.c_wchar_p,D,P,P,P,C.c_wchar_p,D];k.GetVolumeInformationW.restype=C.c_int32
+    root=C.create_unicode_buffer(32768);name=C.create_unicode_buffer(64)
+    need(k.GetVolumePathNameW(str(p),root,len(root)),'volume_path')
+    need(k.GetVolumeInformationW(root.value,None,0,None,None,None,name,len(name)),'volume_fs')
+    return {'drive':root.value,'filesystem':name.value}
 def main():
     need(os.name=='nt' and sys.version_info>=(3,13),'WINDOWS_PYTHON_313_PLUS_REQUIRED')
     need(all(os.environ.get(k)==v for k,v in {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Windows','GITHUB_RUN_ATTEMPT':'1','GITHUB_EVENT_NAME':'push'}.items()),'HOSTED_FIRST_PUSH_ONLY')
     with tempfile.TemporaryDirectory(prefix='r03-synthetic-inherit-') as d:
-        root=pathlib.Path(d);parent=acl(root)
+        root=pathlib.Path(d);fs=filesystem(root);parent=acl(root)
         rows={}
         for name,mode in [('explicit_700',0o700),('default_inheritance',0o777)]:
             p=root/name;p.mkdir(mode=mode,exist_ok=False)
@@ -34,7 +52,7 @@ def main():
         need(rows['explicit_700']['protected'] and rows['explicit_700']['inherited']==0,'mode700_behavior')
         need(rows['standard_tempfile']['protected'] and rows['standard_tempfile']['inherited']==0,'tempfile_behavior')
         need(not rows['default_inheritance']['protected'] and rows['default_inheritance']['inherited']>0,'default_inheritance_behavior')
-    return {'run':RUN,'status':'PASS','python':sys.version.split()[0],'checks':rows,'parent':parent,'classification':'HOSTED_ORDINARY_WINDOWS_INHERITANCE_NOT_APPCONTAINER','acl_mutated':False,'candidate_executed':False,'core_changed':False}
+    return {'run':RUN,'status':'PASS','python':sys.version.split()[0],'checks':rows,'parent':parent,'scratch_fs':fs,'workspace_fs':filesystem(pathlib.Path.cwd()),'classification':'HOSTED_ORDINARY_WINDOWS_INHERITANCE_NOT_APPCONTAINER','acl_mutated':False,'candidate_executed':False,'core_changed':False}
 # Select an existing hosted tool-cache interpreter only. Never install or download.
 if os.name=='nt' and sys.version_info<(3,13) and os.environ.get('R03_HOSTED_REEXEC')!='1':
     if not all(os.environ.get(k)==v for k,v in {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Windows','GITHUB_RUN_ATTEMPT':'1','GITHUB_EVENT_NAME':'push'}.items()):
