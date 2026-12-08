@@ -1,75 +1,41 @@
-"""Hosted synthetic Windows only. No AppContainer, project source, provider, policy, or real data."""
-import json,os,pathlib,sys,tempfile,subprocess,hashlib
-RUN="R03_HOSTED_DUAL_TEMP_EXPLICIT_SCRATCH_20261208_1"
-KEYS=('TEMP','TMP','HOME','USERPROFILE','LOCALAPPDATA','APPDATA')
-def need(ok,label):
-    if not ok:raise RuntimeError(label)
-def bind_scratch_environment(scratch):
-    # Caller has already checked the exact BOUND_RUN cwd, native root metadata,
-    # restricted token access and read/write denial on non-scratch canaries.
-    need(pathlib.Path.cwd()==scratch and scratch.is_absolute(),'scratch_cwd')
-    need(not any(k.upper().startswith(('OPENAI','ANTHROPIC','GITHUB','GIT_')) for k in os.environ),'ambient_env')
-    need(tempfile.tempdir is None or pathlib.Path(tempfile.tempdir)==scratch,'scratch_temp_cache')
-    need(not list(scratch.iterdir()),'scratch_not_empty_before_bind')
-    # Never trust or probe paths from incoming TEMP/TMP, even when both differ.
-    changed=[k for k in KEYS if k not in os.environ or pathlib.Path(os.environ[k])!=scratch]
-    for k in KEYS:os.environ[k]=str(scratch)
-    tempfile.tempdir=str(scratch)
-    need(all(pathlib.Path(os.environ[k])==scratch for k in KEYS),'scratch_environment')
-    need(pathlib.Path(tempfile.gettempdir())==scratch,'scratch_temp_after')
-    # Explicit dir argument: no fallback search. Confirm actual scratch use and retirement.
-    with tempfile.TemporaryDirectory(dir=str(scratch),prefix='r03-env-proof-') as d:
-        proof=pathlib.Path(d)
-        need(proof.parent==scratch and proof.is_dir(),'scratch_positive_path')
-        with (proof/'synthetic.bin').open('xb') as out:out.write(b'R03_SYNTHETIC_ENV_PROOF')
-        need((proof/'synthetic.bin').read_bytes()==b'R03_SYNTHETIC_ENV_PROOF','scratch_positive_readback')
-    need(not list(scratch.iterdir()),'scratch_positive_retire')
-    return changed
-
-def child():
-    s=pathlib.Path.cwd()
-    if os.environ.get('SYNTHETIC_CACHE_OTHER'):tempfile.tempdir=str(s.parent/'other')
-    before=dict(os.environ);before_cache=tempfile.tempdir
-    try:
-        changed=bind_scratch_environment(s)
-        need(not list(s.iterdir()),'residual')
-        print(json.dumps({'status':'PASS','changed':changed}),flush=True)
-    except RuntimeError as e:
-        need(dict(os.environ)==before and tempfile.tempdir==before_cache,'mutation_on_reject')
-        print(json.dumps({'status':'HOLD','reason':str(e)}),flush=True)
+"""Synthetic ordinary Windows directory inheritance observation only; no ACL edits."""
+import os,sys,tempfile,pathlib,subprocess,json
+RUN='R03_HOSTED_PYTHON_DIRECTORY_INHERITANCE_20261208'
+def need(ok,name):
+    if not ok:raise RuntimeError(name)
+def acl(p):
+    cmd="$ErrorActionPreference='Stop';$a=Get-Acl -LiteralPath $env:R03_SYNTHETIC_PATH; [ordered]@{protected=$a.AreAccessRulesProtected;inherited=@($a.Access | Where-Object IsInherited).Count;explicit=@($a.Access | Where-Object { -not $_.IsInherited }).Count}|ConvertTo-Json -Compress"
+    # Child environment is limited to system essentials and synthetic path.
+    env={k:os.environ[k] for k in ('SystemRoot','WINDIR','PATH','TEMP','TMP') if k in os.environ}
+    env['R03_SYNTHETIC_PATH']=str(p)
+    shell=pathlib.Path(os.environ['SystemRoot'])/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
+    r=subprocess.run([str(shell),'-NoProfile','-NonInteractive','-Command',cmd],env=env,capture_output=True,timeout=20)
+    need(r.returncode==0 and len(r.stdout)<4096,'acl_read')
+    return json.loads(r.stdout)
 def main():
-    need(os.name=='nt' and all(os.environ.get(k)==v for k,v in {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Windows','GITHUB_RUN_ATTEMPT':'1','GITHUB_EVENT_NAME':'push'}.items()),'HOSTED_FIRST_PUSH_ONLY')
-    with tempfile.TemporaryDirectory(prefix='synthetic-env-dual-') as td:
-        root=pathlib.Path(td);s=root/'scratch';s.mkdir();other=root/'other';other.mkdir()
-        def probe(changes,missing=(),dirty=False):
-            system=os.environ['SystemRoot'];env={'SystemRoot':system,'WINDIR':system,'PATH':str(pathlib.Path(system)/'System32'),**{k:str(s) for k in KEYS}}
-            env.update(changes)
-            for k in missing:env.pop(k)
-            if dirty:(s/'existing.bin').write_bytes(b'keep')
+    need(os.name=='nt' and sys.version_info>=(3,13),'WINDOWS_PYTHON_313_PLUS_REQUIRED')
+    need(all(os.environ.get(k)==v for k,v in {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Windows','GITHUB_RUN_ATTEMPT':'1','GITHUB_EVENT_NAME':'push'}.items()),'HOSTED_FIRST_PUSH_ONLY')
+    with tempfile.TemporaryDirectory(prefix='r03-synthetic-inherit-') as d:
+        root=pathlib.Path(d);parent=acl(root)
+        rows={}
+        for name,mode in [('explicit_700',0o700),('default_inheritance',0o777)]:
+            p=root/name;p.mkdir(mode=mode,exist_ok=False)
             try:
-                p=subprocess.run([sys.executable,'-I','-B','-S',str(pathlib.Path(__file__).resolve()),'--child'],cwd=s,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=12)
-                need(p.returncode==0 and len(p.stdout)<=4096 and not p.stderr,'child_protocol')
-                if dirty:need((s/'existing.bin').read_bytes()==b'keep','existing_changed')
-                else:need(not list(s.iterdir()),'scratch_residue')
-                need(not list(other.iterdir()),'other_changed')
-                return json.loads(p.stdout)
-            finally:
-                if dirty:(s/'existing.bin').unlink()
-        cases=[
-            ('both_changed',probe({'TEMP':str(other),'TMP':str(other)}),{'status':'PASS','changed':['TEMP','TMP']}),
-            ('both_missing',probe({},('TEMP','TMP')),{'status':'PASS','changed':['TEMP','TMP']}),
-            ('all_changed',probe({k:str(other) for k in KEYS}),{'status':'PASS','changed':list(KEYS)}),
-            ('all_missing',probe({},KEYS),{'status':'PASS','changed':list(KEYS)}),
-            ('mixed',probe({'TEMP':str(other),'HOME':str(other)},('TMP','APPDATA')),{'status':'PASS','changed':['TEMP','TMP','HOME','APPDATA']}),
-            ('nonempty',probe({},dirty=True),{'status':'HOLD','reason':'scratch_not_empty_before_bind'}),
-            ('cache_outside_with_dual_mismatch',probe({'TEMP':str(other),'TMP':str(other),'SYNTHETIC_CACHE_OTHER':'1'}),{'status':'HOLD','reason':'scratch_temp_cache'}),
-            ('ambient_with_dual_mismatch',probe({'TEMP':str(other),'TMP':str(other),'GIT_SYNTHETIC':'1'}),{'status':'HOLD','reason':'ambient_env'})]
-        for label,got,want in cases:need(got==want,'case_'+label+':'+str(got))
-    return {'run':RUN,'status':'PASS','classification':'HOSTED_EXPLICIT_SCRATCH_SYNTHETIC_NOT_APPCONTAINER','checks':{label:got for label,got,_ in cases},'appcontainer_started':False,'candidate_executed':False,'core_changed':False,'network_isolation_proven':False}
-if __name__=='__main__':
-    if sys.argv[1:]==['--child']:child()
-    else:
-        try:out=main()
-        except Exception as e:out={'run':RUN,'status':'HOLD','failure':str(e)[:220],'core_changed':False}
-        print('PROBE_RESULT '+json.dumps(out,sort_keys=True),flush=True)
-        sys.exit(0 if out['status']=='PASS' else 3)
+                rows[name]=acl(p)
+                f=p/'synthetic.bin'
+                with f.open('xb') as o:o.write(b'R03_SYNTHETIC')
+                need(f.read_bytes()==b'R03_SYNTHETIC','readback')
+                f.unlink();need(not list(p.iterdir()),'empty')
+            finally:p.rmdir()
+        with tempfile.TemporaryDirectory(dir=root,prefix='standard-') as p:
+            rows['standard_tempfile']=acl(pathlib.Path(p))
+        need(not list(root.iterdir()),'residue')
+        need(parent['protected'] and parent['explicit']>0,'parent_acl')
+        need(rows['explicit_700']['protected'] and rows['explicit_700']['inherited']==0,'mode700_behavior')
+        need(rows['standard_tempfile']['protected'] and rows['standard_tempfile']['inherited']==0,'tempfile_behavior')
+        need(not rows['default_inheritance']['protected'] and rows['default_inheritance']['inherited']>0,'default_inheritance_behavior')
+    return {'run':RUN,'status':'PASS','python':sys.version.split()[0],'checks':rows,'parent':parent,'classification':'HOSTED_ORDINARY_WINDOWS_INHERITANCE_NOT_APPCONTAINER','acl_mutated':False,'candidate_executed':False,'core_changed':False}
+try:out=main()
+except Exception as e:out={'run':RUN,'status':'HOLD','failure':type(e).__name__+':'+str(e)[:200],'core_changed':False}
+print('PROBE_RESULT '+json.dumps(out,sort_keys=True),flush=True)
+sys.exit(0 if out['status']=='PASS' else 3)
