@@ -1,6 +1,6 @@
 """Synthetic local-only ordinary Windows Git command/cleanup probe. No private source."""
 import os, sys, tempfile, pathlib, subprocess, hashlib, json, time, ctypes as C
-RUN='R03_HOSTED_COLLECTOR_LOCAL_GIT_FORMS_20261209'
+RUN='R03_HOSTED_COLLECTOR_INSTALLED_NATIVE_GIT_20261209'
 def need(ok,name):
     if not ok:raise RuntimeError(name)
 def filesystem(p):
@@ -13,8 +13,21 @@ def filesystem(p):
     return {'drive':root.value,'filesystem':name.value}
 def main():
     need(os.name=='nt' and all(os.environ.get(k)==v for k,v in {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Windows','GITHUB_RUN_ATTEMPT':'1','GITHUB_EVENT_NAME':'push'}.items()),'HOSTED_FIRST_PUSH_ONLY')
-    git=pathlib.Path(r'C:\Program Files\Git\mingw64\bin\git.exe')
-    need(git.is_file() and not git.is_symlink(),'installed_git_missing')
+    import shutil
+    located=shutil.which('git.exe')
+    need(located is not None,'hosted_git_not_in_path')
+    initial=pathlib.Path(located).resolve(strict=True)
+    roots=[initial.parent, *initial.parents]
+    candidates=[]
+    for root in roots:
+        for arch in ('mingw64','ucrt64','clang64'):
+            p=root/arch/'bin'/'git.exe'
+            if p.is_file() and not p.is_symlink():candidates.append(p.resolve(strict=True))
+    candidates=list(dict.fromkeys(candidates))
+    if not candidates:
+        print('HOSTED_GIT_LOCATION '+str(initial),flush=True)
+    need(len(candidates)==1,'native_git_not_uniquely_located')
+    git=candidates[0]
     git_sha=hashlib.sha256(git.read_bytes()).hexdigest()
     system=pathlib.Path(os.environ['SystemRoot']);need(system.is_absolute(),'system_path')
     deadline=time.monotonic()+90
