@@ -1,6 +1,6 @@
 """Synthetic local-only ordinary Windows bytecode-cache placement probe. No private source."""
 import os, sys, tempfile, pathlib, subprocess, hashlib, json, time, ctypes as C
-RUN='R03_HOSTED_SCOPED_PYCACHE_20261209'
+RUN='R03_HOSTED_ABSOLUTE_CACHE_DIAGNOSTIC_20261209'
 def need(ok,name):
     if not ok:raise RuntimeError(name)
 def filesystem(p):
@@ -22,10 +22,13 @@ def main():
         cmd=[sys.executable,'-I','-B','-S','-X','pycache_prefix='+str(cache)]
         def call(args):
             return subprocess.run(cmd+args,cwd=source,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=15)
-        a=call(['-m','compileall','-q','.'])
-        b=call(['tests/check.py'])
+        a=call(['-m','compileall','-q',str(source)])
+        b=call([str(source/'tests/check.py')])
         need(a.returncode==b.returncode==0 and b.stdout.strip()==b'EXPLICIT_COMPILE_OK','COMPILE_RESULT')
-        pycs=list(cache.rglob('*.pyc'));need(len(pycs)==2,'CACHE_COUNT')
+        pycs=list(cache.rglob('*.pyc'))
+        info=call(['-c','import sys, importlib.util, json; print(json.dumps([sys.pycache_prefix,sys.dont_write_bytecode,importlib.util.cache_from_source("one.py")]))'])
+        print('CACHE_DIAGNOSTIC '+json.dumps({'relative_cache_files':[str(x.relative_to(root)) for x in root.rglob('*.pyc')],'compileall_stdout':a.stdout.decode(errors='replace')[:1000],'compileall_stderr':a.stderr.decode(errors='replace')[:1000],'runtime':info.stdout.decode(errors='replace')[:1000],'runtime_error':info.stderr.decode(errors='replace')[:1000]}),flush=True)
+        need(len(pycs)==2,'CACHE_COUNT')
         need(sorted(x.name for x in pycs)==sorted(['one.'+sys.implementation.cache_tag+'.pyc','check.'+sys.implementation.cache_tag+'.pyc']),'EXACT_CACHE_FILENAMES')
         need(all((source/k).read_bytes()==v for k,v in data.items()) and set(str(x.relative_to(source)).replace('\\','/') for x in source.rglob('*') if x.is_file())==set(data),'SOURCE_TREE_UNCHANGED')
         need(not (root/'unused-env-prefix').exists(),'CLI_PREFIX_NOT_ENV')
