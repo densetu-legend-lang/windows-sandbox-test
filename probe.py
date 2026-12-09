@@ -1,6 +1,6 @@
 """Synthetic local-only ordinary Windows Git command/cleanup probe. No private source."""
 import os, sys, tempfile, pathlib, subprocess, hashlib, json, time, ctypes as C
-RUN='R03_HOSTED_COLLECTOR_INSTALLED_NATIVE_GIT_20261209'
+RUN='R03_HOSTED_EXPLICIT_GIT_AUDIT_EVENT_20261209'
 def need(ok,name):
     if not ok:raise RuntimeError(name)
 def filesystem(p):
@@ -30,53 +30,30 @@ def main():
     git=candidates[0]
     git_sha=hashlib.sha256(git.read_bytes()).hexdigest()
     system=pathlib.Path(os.environ['SystemRoot']);need(system.is_absolute(),'system_path')
-    deadline=time.monotonic()+90
-    with tempfile.TemporaryDirectory(prefix='r03-hosted-local-forms-') as d:
+    with tempfile.TemporaryDirectory(prefix='r03-hosted-audit-event-') as d:
         root=pathlib.Path(d);fs=filesystem(root);need(fs['filesystem']=='NTFS','NTFS_ONLY')
-        repo=root/'repo';empty=root/'empty';home=root/'home'
-        for p in (repo,empty,home):p.mkdir()
-        (repo/'sub').mkdir()
-        for n,b in [('one.txt',b'one\n'),('sub/two.txt',b'two\n'),('three.txt',b'three\n')]:
-            (repo/n).write_bytes(b)
-        env={'SystemRoot':str(system),'WINDIR':str(system),'PATH':str(system/'System32'),'TEMP':str(root),'TMP':str(root),'HOME':str(home),'USERPROFILE':str(home),'APPDATA':str(home),'LOCALAPPDATA':str(home),'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':os.devnull,'GIT_CONFIG_SYSTEM':os.devnull,'GIT_TERMINAL_PROMPT':'0','GIT_ATTR_NOSYSTEM':'1','GIT_NO_REPLACE_OBJECTS':'1','GIT_ALLOW_PROTOCOL':'','GIT_EXEC_PATH':str(empty),'GIT_TEMPLATE_DIR':str(empty),'GIT_OPTIONAL_LOCKS':'0','GIT_LITERAL_PATHSPECS':'1'}
-        common=[str(git),'-c','core.hooksPath='+str(empty),'-c','core.fsmonitor=false','-c','credential.helper=','-c','commit.gpgsign=false','-c','gc.auto=0','-c','maintenance.auto=false']
-        count=0
-        def go(args,read_only=False):
-            nonlocal count
-            need(time.monotonic()<deadline,'time_bound')
-            count+=1
-            r=subprocess.run(common+(['--no-optional-locks'] if read_only else [])+list(args),cwd=repo,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=7,creationflags=subprocess.DETACHED_PROCESS)
-            need(r.returncode==0,'local_git_'+args[0]+'_exit_'+str(r.returncode))
-            need(len(r.stdout)+len(r.stderr)<=65536,'output_bound')
-            return r.stdout
-        for args in [('init','--template='+str(empty)),('config','--local','user.email','fixture@example.invalid'),('config','--local','user.name','Synthetic'),('add','--','one.txt','sub/two.txt','three.txt'),('commit','-m','baseline')]:go(args)
-        (repo/'untracked.txt').write_bytes(b'synthetic\n')
-        forms=[('ls-files','-z'),('status','--short','--untracked-files=all'),('rev-parse','--is-inside-work-tree'),('rev-parse','HEAD'),('branch','--show-current'),('describe','--tags','--always','--dirty'),('tag','--points-at','HEAD'),('log','-8','--oneline','--decorate'),('diff','--stat'),('diff','--name-status')]
-        pre=(repo/'.git'/'config').read_bytes()
-        head=None
-        for i in range(4):
-            for f in forms:
-                out=go(f,True)
-                if f==('ls-files','-z'):need(set(out.rstrip(b'\0').split(b'\0'))=={b'one.txt',b'sub/two.txt',b'three.txt'},'tracked_set')
-                if f==('rev-parse','HEAD'):
-                    need(len(out.strip())==40,'head_shape')
-                    if head is None:head=out
-                    else:need(out==head,'head_changed')
-        need(count==45 and (repo/'.git'/'config').read_bytes()==pre,'command_count_or_config_changed')
-        objects=[p for p in (repo/'.git'/'objects').glob('*/*') if p.is_file() and len(p.parent.name)==2 and len(p.name)==38]
-        readonly=[p for p in objects if p.stat().st_file_attributes & 1]
-        # Synthetic rollback file and byte-range lock exercise only in this owned directory.
-        import msvcrt
-        lock=root/'test.lock'
-        with lock.open('xb+') as f:
-            f.write(b'\0');f.flush();os.fsync(f.fileno());f.seek(0)
-            msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
-            f.seek(0);msvcrt.locking(f.fileno(),msvcrt.LK_UNLCK,1)
-        fd,name=tempfile.mkstemp(prefix='synthetic-',suffix='.tmp',dir=root)
-        with os.fdopen(fd,'wb') as f:f.write(b'fixture');f.flush();os.fsync(f.fileno())
-        final=root/'fixture.json';os.replace(name,final);need(final.read_bytes()==b'fixture','replace_readback')
-        result={'run':RUN,'status':'PASS','classification':'ORDINARY_HOSTED_WINDOWS_LOCAL_GIT_AND_FILE_IO_NOT_APPCONTAINER','scratch_fs':fs,'git_sha256':git_sha,'git_commands':count,'loose_objects':len(objects),'readonly_loose_objects':len(readonly),'config_unchanged':True,'locking_and_atomic_replace':True,'core_changed':False,'candidate_executed':False,'provider_started':False}
-    need(not root.exists(),'synthetic_cleanup_residue');result['scratch_removed']=True;return result
+        cfg=root/'empty-config'
+        with cfg.open('xb'):pass
+        env={'SystemRoot':str(system),'WINDIR':str(system),'PATH':str(system/'System32'),'TEMP':str(root),'TMP':str(root),'HOME':str(root),'USERPROFILE':str(root),'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':str(cfg),'GIT_CONFIG_SYSTEM':str(cfg),'GIT_ALLOW_PROTOCOL':'','GIT_TERMINAL_PROMPT':'0'}
+        cmd=[str(git),'--version']
+        pending=(str(git),subprocess.list2cmdline(cmd),str(root),env)
+        audited=False;violations=[]
+        def audit(event,args):
+            nonlocal audited
+            if event=='subprocess.Popen':
+                if not audited and args==pending:
+                    audited=True;return
+                violations.append(event);raise RuntimeError('UNBOUND_PROCESS')
+        sys.addaudithook(audit)
+        result=subprocess.run(cmd,executable=str(git),cwd=str(root),env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=7,creationflags=subprocess.DETACHED_PROCESS)
+        need(audited and result.returncode==0 and result.stdout.startswith(b'git version '),'exact_audit_and_exit')
+        try:subprocess.run(cmd,executable=str(git),cwd=str(root),env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=7,creationflags=subprocess.DETACHED_PROCESS)
+        except RuntimeError as e:need(str(e)=='UNBOUND_PROCESS','unexpected_denial')
+        else:raise RuntimeError('second_launch_accepted')
+        need(violations==['subprocess.Popen'],'audit_rejection_count')
+        need(cfg.read_bytes()==b'' and list(root.iterdir())==[cfg],'fixture_changed')
+        out={'run':RUN,'status':'PASS','classification':'HOSTED_ORDINARY_WINDOWS_AUDIT_TUPLE_ONLY_NOT_APPCONTAINER','python':sys.version.split()[0],'scratch_fs':fs,'git_sha256':git_sha,'exact_audit_tuple':True,'explicit_executable':True,'duplicate_rejected_before_launch':True,'successful_launches':1,'core_changed':False,'candidate_executed':False}
+    need(not root.exists(),'scratch_residue');out['scratch_removed']=True;return out
 try:out=main()
 except Exception as e:out={'run':RUN,'status':'HOLD','failure':type(e).__name__+':'+str(e)[:150],'core_changed':False}
 print('PROBE_RESULT '+json.dumps(out,sort_keys=True),flush=True);sys.exit(0 if out['status']=='PASS' else 3)
