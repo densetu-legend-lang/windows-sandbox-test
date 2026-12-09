@@ -1,82 +1,8 @@
-"""Synthetic ordinary Windows protected directory creation only; no existing ACL edits."""
-import os,sys,tempfile,pathlib,subprocess,json,ctypes as C
-RUN='R03_HOSTED_PROTECTED_DACL_LOW_LABEL_CREATE_20261208'
+"""Synthetic local-only ordinary Windows Git command/cleanup probe. No private source."""
+import os, sys, tempfile, pathlib, subprocess, hashlib, json, time, ctypes as C
+RUN='R03_HOSTED_COLLECTOR_LOCAL_GIT_FORMS_20261209'
 def need(ok,name):
     if not ok:raise RuntimeError(name)
-class Native:
-    def __init__(self):
-        P=C.c_void_p;D=C.c_uint32;B=C.c_int32
-        self.a=C.WinDLL('advapi32.dll',use_last_error=True)
-        self.k=C.WinDLL('kernel32.dll',use_last_error=True)
-        def bind(lib,n,args,ret=B):
-            f=getattr(lib,n);f.argtypes=args;f.restype=ret;return f
-        self.get=bind(self.a,'GetNamedSecurityInfoW',[C.c_wchar_p,D,D,P,P,C.POINTER(P),P,C.POINTER(P)],D)
-        self.ctl=bind(self.a,'GetSecurityDescriptorControl',[P,C.POINTER(C.c_uint16),C.POINTER(D)])
-        self.free=bind(self.k,'LocalFree',[P],P)
-        class SA(C.Structure):
-            _fields_=[('nLength',D),('lpSecurityDescriptor',P),('bInheritHandle',B)]
-        self.SA=SA
-        self.create=bind(self.k,'CreateDirectoryW',[C.c_wchar_p,C.POINTER(SA)])
-        self.to_string=bind(self.a,'ConvertSecurityDescriptorToStringSecurityDescriptorW',[P,D,D,C.POINTER(P),P])
-        self.from_string=bind(self.a,'ConvertStringSecurityDescriptorToSecurityDescriptorW',[C.c_wchar_p,D,C.POINTER(P),P])
-    def root_with_low_label(self,root):
-        sd,_=self.query(root,dacl_only=True)
-        text=C.c_void_p();new=C.c_void_p()
-        try:
-            need(self.to_string(sd,1,4,C.byref(text),None),'dacl_to_sddl')
-            sddl=C.wstring_at(text)
-            need(sddl.startswith('D:P') and 'S:' not in sddl,'root_sddl')
-            need(self.from_string(sddl+'S:(ML;OICI;NW;;;LW)',1,C.byref(new),None),'low_sddl')
-            p=root/'low-root'
-            sa=self.SA(C.sizeof(self.SA),new,0)
-            need(self.create(str(p),C.byref(sa)),'low_root_create_'+str(C.get_last_error()))
-            return p
-        finally:
-            if text.value:self.free(text)
-            if new.value:self.free(new)
-            self.free(sd)
-
-    def query(self,p,dacl_only=False):
-        d=C.c_void_p();s=C.c_void_p();sd=C.c_void_p()
-        need(self.get(str(p),1,4 if dacl_only else 20,None,None,C.byref(d),None if dacl_only else C.byref(s),C.byref(sd))==0,'read_dacl_label')
-        try:
-            ctl=C.c_uint16();rev=C.c_uint32()
-            need(self.ctl(sd,C.byref(ctl),C.byref(rev)) and d.value,'read_control')
-            n=int.from_bytes(C.string_at(d,8)[2:4],'little')
-            need(8<=n<=65535,'acl_length')
-            label=None
-            if not dacl_only:
-                need(s.value,'missing_low_label')
-                ln=int.from_bytes(C.string_at(s,8)[2:4],'little');need(8<=ln<=65535,'label_length')
-                label=C.string_at(s,ln)
-                st=C.c_void_p()
-                try:
-                    need(self.to_string(sd,1,16,C.byref(st),None),'label_sddl')
-                    need(';;;LW)' in C.wstring_at(st),'label_not_low')
-                finally:
-                    if st.value:self.free(st)
-            return sd,(bool(ctl.value&0x1000),C.string_at(d,n),label)
-        except BaseException:
-            self.free(sd);raise
-    def signature(self,p):
-        sd,sig=self.query(p)
-        self.free(sd);return sig
-    def child(self,parent,name):
-        need(name in ('proof','nested','repeat','collision') and parent.is_dir() and not parent.is_symlink(),'synthetic_scope')
-        p=parent/name
-        sd,sig=self.query(parent)
-        try:
-            need(sig[0],'parent_protection_required')
-            sa=self.SA(C.sizeof(self.SA),sd,0)
-            C.set_last_error(0)
-            ok=self.create(str(p),C.byref(sa))
-            err=C.get_last_error()
-            if not ok:
-                need(err==183,'native_create_'+str(err))
-                return None
-            need(self.signature(p)==sig,'protected_dacl_exact')
-            return p
-        finally:self.free(sd)
 def filesystem(p):
     k=C.WinDLL('kernel32.dll',use_last_error=True);D=C.c_uint32;P=C.c_void_p
     k.GetVolumePathNameW.argtypes=[C.c_wchar_p,C.c_wchar_p,D];k.GetVolumePathNameW.restype=C.c_int32
@@ -86,53 +12,58 @@ def filesystem(p):
     need(k.GetVolumeInformationW(root.value,None,0,None,None,None,name,len(name)),'volume_fs')
     return {'drive':root.value,'filesystem':name.value}
 def main():
-    need(os.name=='nt' and sys.version_info>=(3,13),'WINDOWS_PYTHON_313_PLUS_REQUIRED')
-    need(all(os.environ.get(k)==v for k,v in {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Windows','GITHUB_RUN_ATTEMPT':'1','GITHUB_EVENT_NAME':'push'}.items()),'HOSTED_FIRST_PUSH_ONLY')
-    checks={};native=Native()
-    with tempfile.TemporaryDirectory(prefix='r03-protected-create-') as d:
-        outer=pathlib.Path(d);fs=filesystem(outer);need(fs['filesystem']=='NTFS','NTFS_ONLY');root=native.root_with_low_label(outer)
-        parent=native.signature(root);need(parent[0],'parent_protected')
-        def use(p):
-            f=p/'synthetic.bin'
-            with f.open('xb') as o:o.write(b'R03_SYNTHETIC')
-            need(f.read_bytes()==b'R03_SYNTHETIC','readback')
-            f.unlink();need(not list(p.iterdir()),'empty')
-        proof=native.child(root,'proof');need(proof is not None,'proof_create')
-        use(proof);checks['write_read_retire']=True
-        nested=native.child(proof,'nested');need(nested is not None,'nested_create')
-        use(nested);nested.rmdir();proof.rmdir();checks['nested_exact_protection']=True
-        for _ in range(32):
-            p=native.child(root,'repeat');need(p is not None,'repeat_create')
-            use(p);p.rmdir()
-        checks['32_successive_scopes']=True
-        p=native.child(root,'collision');need(p is not None,'collision_initial')
-        marker=p/'keep.bin';marker.write_bytes(b'keep')
-        need(native.child(root,'collision') is None and marker.read_bytes()==b'keep','collision_no_overwrite')
-        marker.unlink();p.rmdir();checks['collision_rejected']=True
-        try:native.child(root,'../outside')
-        except RuntimeError as e:need(str(e)=='synthetic_scope','unexpected_rejection')
-        else:raise RuntimeError('outside_accepted')
-        checks['outside_rejected']=True
-        need(native.signature(root)==parent,'parent_changed');checks['parent_unchanged']=True
-        need(not list(root.iterdir()),'residual');root.rmdir();need(not list(outer.iterdir()),'outer_residual');checks['no_residual']=True
-    return {'run':RUN,'status':'PASS','python':sys.version.split()[0],'checks':checks,'scratch_fs':fs,'workspace_fs':filesystem(pathlib.Path.cwd()),'classification':'HOSTED_ORDINARY_WINDOWS_PROTECTED_DACL_LOW_LABEL_CREATE_NOT_APPCONTAINER','appcontainer_started':False,'low_label_verified':True,'existing_acl_changed':False,'candidate_executed':False,'core_changed':False}
-# Select an existing hosted tool-cache interpreter only. Never install or download.
-if os.name=='nt' and sys.version_info<(3,13) and os.environ.get('R03_HOSTED_REEXEC')!='1':
-    if not all(os.environ.get(k)==v for k,v in {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Windows','GITHUB_RUN_ATTEMPT':'1','GITHUB_EVENT_NAME':'push'}.items()):
-        sys.exit(3)
-    root=pathlib.Path(os.environ['RUNNER_TOOL_CACHE'])/'Python'
-    candidates=[]
-    if root.is_dir():
-        for p in root.iterdir():
-            parts=p.name.split('.')
-            if len(parts)==3 and all(x.isdigit() for x in parts) and int(parts[0])==3 and int(parts[1]) in (13,14):
-                exe=p/'x64'/'python.exe'
-                if exe.is_file():candidates.append((tuple(map(int,parts)),exe))
-    if candidates:
-        exe=max(candidates)[1]
-        env=dict(os.environ,R03_HOSTED_REEXEC='1')
-        sys.exit(subprocess.run([str(exe),'-I','-B','-S',str(pathlib.Path(__file__).resolve())],env=env,timeout=100).returncode)
+    need(os.name=='nt' and all(os.environ.get(k)==v for k,v in {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','RUNNER_OS':'Windows','GITHUB_RUN_ATTEMPT':'1','GITHUB_EVENT_NAME':'push'}.items()),'HOSTED_FIRST_PUSH_ONLY')
+    git=pathlib.Path(r'C:\Program Files\Git\mingw64\bin\git.exe')
+    need(git.is_file() and not git.is_symlink(),'installed_git_missing')
+    git_sha=hashlib.sha256(git.read_bytes()).hexdigest()
+    system=pathlib.Path(os.environ['SystemRoot']);need(system.is_absolute(),'system_path')
+    deadline=time.monotonic()+90
+    with tempfile.TemporaryDirectory(prefix='r03-hosted-local-forms-') as d:
+        root=pathlib.Path(d);fs=filesystem(root);need(fs['filesystem']=='NTFS','NTFS_ONLY')
+        repo=root/'repo';empty=root/'empty';home=root/'home'
+        for p in (repo,empty,home):p.mkdir()
+        (repo/'sub').mkdir()
+        for n,b in [('one.txt',b'one\n'),('sub/two.txt',b'two\n'),('three.txt',b'three\n')]:
+            (repo/n).write_bytes(b)
+        env={'SystemRoot':str(system),'WINDIR':str(system),'PATH':str(system/'System32'),'TEMP':str(root),'TMP':str(root),'HOME':str(home),'USERPROFILE':str(home),'APPDATA':str(home),'LOCALAPPDATA':str(home),'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':os.devnull,'GIT_CONFIG_SYSTEM':os.devnull,'GIT_TERMINAL_PROMPT':'0','GIT_ATTR_NOSYSTEM':'1','GIT_NO_REPLACE_OBJECTS':'1','GIT_ALLOW_PROTOCOL':'','GIT_EXEC_PATH':str(empty),'GIT_TEMPLATE_DIR':str(empty),'GIT_OPTIONAL_LOCKS':'0','GIT_LITERAL_PATHSPECS':'1'}
+        common=[str(git),'-c','core.hooksPath='+str(empty),'-c','core.fsmonitor=false','-c','credential.helper=','-c','commit.gpgsign=false','-c','gc.auto=0','-c','maintenance.auto=false']
+        count=0
+        def go(args,read_only=False):
+            nonlocal count
+            need(time.monotonic()<deadline,'time_bound')
+            count+=1
+            r=subprocess.run(common+(['--no-optional-locks'] if read_only else [])+list(args),cwd=repo,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=7,creationflags=subprocess.DETACHED_PROCESS)
+            need(r.returncode==0,'local_git_'+args[0]+'_exit_'+str(r.returncode))
+            need(len(r.stdout)+len(r.stderr)<=65536,'output_bound')
+            return r.stdout
+        for args in [('init','--template='+str(empty)),('config','--local','user.email','fixture@example.invalid'),('config','--local','user.name','Synthetic'),('add','--','one.txt','sub/two.txt','three.txt'),('commit','-m','baseline')]:go(args)
+        (repo/'untracked.txt').write_bytes(b'synthetic\n')
+        forms=[('ls-files','-z'),('status','--short','--untracked-files=all'),('rev-parse','--is-inside-work-tree'),('rev-parse','HEAD'),('branch','--show-current'),('describe','--tags','--always','--dirty'),('tag','--points-at','HEAD'),('log','-8','--oneline','--decorate'),('diff','--stat'),('diff','--name-status')]
+        pre=(repo/'.git'/'config').read_bytes()
+        head=None
+        for i in range(4):
+            for f in forms:
+                out=go(f,True)
+                if f==('ls-files','-z'):need(set(out.rstrip(b'\0').split(b'\0'))=={b'one.txt',b'sub/two.txt',b'three.txt'},'tracked_set')
+                if f==('rev-parse','HEAD'):
+                    need(len(out.strip())==40,'head_shape')
+                    if head is None:head=out
+                    else:need(out==head,'head_changed')
+        need(count==45 and (repo/'.git'/'config').read_bytes()==pre,'command_count_or_config_changed')
+        objects=[p for p in (repo/'.git'/'objects').glob('*/*') if p.is_file() and len(p.parent.name)==2 and len(p.name)==38]
+        readonly=[p for p in objects if p.stat().st_file_attributes & 1]
+        # Synthetic rollback file and byte-range lock exercise only in this owned directory.
+        import msvcrt
+        lock=root/'test.lock'
+        with lock.open('xb+') as f:
+            f.write(b'\0');f.flush();os.fsync(f.fileno());f.seek(0)
+            msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
+            f.seek(0);msvcrt.locking(f.fileno(),msvcrt.LK_UNLCK,1)
+        fd,name=tempfile.mkstemp(prefix='synthetic-',suffix='.tmp',dir=root)
+        with os.fdopen(fd,'wb') as f:f.write(b'fixture');f.flush();os.fsync(f.fileno())
+        final=root/'fixture.json';os.replace(name,final);need(final.read_bytes()==b'fixture','replace_readback')
+        result={'run':RUN,'status':'PASS','classification':'ORDINARY_HOSTED_WINDOWS_LOCAL_GIT_AND_FILE_IO_NOT_APPCONTAINER','scratch_fs':fs,'git_sha256':git_sha,'git_commands':count,'loose_objects':len(objects),'readonly_loose_objects':len(readonly),'config_unchanged':True,'locking_and_atomic_replace':True,'core_changed':False,'candidate_executed':False,'provider_started':False}
+    need(not root.exists(),'synthetic_cleanup_residue');result['scratch_removed']=True;return result
 try:out=main()
-except Exception as e:out={'run':RUN,'status':'HOLD','failure':type(e).__name__+':'+str(e)[:200],'core_changed':False}
-print('PROBE_RESULT '+json.dumps(out,sort_keys=True),flush=True)
-sys.exit(0 if out['status']=='PASS' else 3)
+except Exception as e:out={'run':RUN,'status':'HOLD','failure':type(e).__name__+':'+str(e)[:150],'core_changed':False}
+print('PROBE_RESULT '+json.dumps(out,sort_keys=True),flush=True);sys.exit(0 if out['status']=='PASS' else 3)
