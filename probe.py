@@ -1,133 +1,22 @@
-"""Independent synthetic Windows runner probe. No application or local-user data.
-Tests in-memory P/Invoke bindings in OS Windows PowerShell, exclusive creation,
-initial protected ACL/owner readback, identity-bound nonrecursive retirement.
-Never runs on the user's PC. No UAC, service/task, network or policy modification.
+"""Independent synthetic hosted-only data placement/retirement test.
+Generic Windows API scratch lifecycle; no real application inputs or user data.
 """
 import base64, ctypes as C, hashlib, json, os, pathlib, subprocess, sys, tempfile
-RUN='HOSTED_PROTECTED_SCRATCH_NATIVE_PRIMITIVES_20261211'
-PS=r'''
-$ErrorActionPreference='Stop'
-$PSModuleAutoLoadingPreference='None'
-function Need([bool]$v,[string]$why){ if(-not $v){throw $why} }
-$M=[Runtime.InteropServices.Marshal]
-$Z=[IntPtr]::Zero
-$Bad=[IntPtr]::new(-1)
-$system=[Environment]::SystemDirectory
-Need ([IntPtr]::Size -eq 8 -and $PSVersionTable.PSEdition -eq 'Desktop') 'HOST'
-$id=[Security.Principal.WindowsIdentity]::GetCurrent()
-try { $principal=[Security.Principal.WindowsPrincipal]::new($id); Need ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'ADMIN_TOKEN_REQUIRED' } finally {$id.Dispose()}
-$an=[Reflection.AssemblyName]::new('SyntheticNativePrimitives')
-$ab=[AppDomain]::CurrentDomain.DefineDynamicAssembly($an,[Reflection.Emit.AssemblyBuilderAccess]::Run)
-$tb=$ab.DefineDynamicModule('InMemory').DefineType('NativePrimitives',[Reflection.TypeAttributes]'Public, Abstract, Sealed')
-function Bind([string]$n,[string]$dll,[type]$ret,[type[]]$types){
- $b=$tb.DefinePInvokeMethod($n,[IO.Path]::Combine($system,$dll),[Reflection.MethodAttributes]'Public, Static, PinvokeImpl',[Reflection.CallingConventions]::Standard,$ret,$types,[Runtime.InteropServices.CallingConvention]::Winapi,[Runtime.InteropServices.CharSet]::Unicode)
- $b.SetImplementationFlags($b.GetMethodImplementationFlags() -bor [Reflection.MethodImplAttributes]::PreserveSig)
-}
-Bind 'CreateDirectoryW' 'kernel32.dll' ([bool]) @([string],[IntPtr])
-Bind 'CreateFileW' 'kernel32.dll' ([IntPtr]) @([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr])
-Bind 'CloseHandle' 'kernel32.dll' ([bool]) @([IntPtr])
-Bind 'GetFileInformationByHandleEx' 'kernel32.dll' ([bool]) @([IntPtr],[int],[IntPtr],[uint32])
-Bind 'SetFileInformationByHandle' 'kernel32.dll' ([bool]) @([IntPtr],[int],[IntPtr],[uint32])
-Bind 'WriteFile' 'kernel32.dll' ([bool]) @([IntPtr],[IntPtr],[uint32],[IntPtr],[IntPtr])
-Bind 'ReadFile' 'kernel32.dll' ([bool]) @([IntPtr],[IntPtr],[uint32],[IntPtr],[IntPtr])
-Bind 'SetFilePointerEx' 'kernel32.dll' ([bool]) @([IntPtr],[int64],[IntPtr],[uint32])
-Bind 'FlushFileBuffers' 'kernel32.dll' ([bool]) @([IntPtr])
-Bind 'GetSecurityInfo' 'advapi32.dll' ([uint32]) @([IntPtr],[int],[uint32],[IntPtr],[IntPtr],[IntPtr],[IntPtr],[IntPtr])
-Bind 'GetSecurityDescriptorLength' 'advapi32.dll' ([uint32]) @([IntPtr])
-Bind 'LocalFree' 'kernel32.dll' ([IntPtr]) @([IntPtr])
-$N=$tb.CreateType()
-function Valid([IntPtr]$h){return ($h -ne $Z -and $h -ne $Bad)}
-function Close([IntPtr]$h){Need ($N::CloseHandle($h)) 'HANDLE_CLOSE'}
-function Descriptor([bool]$dir){
- $s='O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)'
- if($dir){$s='O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'}
- return [Security.AccessControl.RawSecurityDescriptor]::new($s)
-}
-function SecurityAttributes([bool]$dir){
- $d=Descriptor $dir; $bytes=[byte[]]::new($d.BinaryLength); $d.GetBinaryForm($bytes,0)
- $sd=$M::AllocHGlobal($bytes.Length); $sa=$M::AllocHGlobal(24)
- $M::Copy($bytes,0,$sd,$bytes.Length)
- $M::Copy([byte[]]::new(24),0,$sa,24)
- $M::WriteInt32($sa,0,24);$M::WriteIntPtr($sa,8,$sd)
- return @{sa=$sa;sd=$sd}
-}
-function FreeAttributes($s){$M::FreeHGlobal($s.sa);$M::FreeHGlobal($s.sd)}
-function CheckAcl([IntPtr]$h,[bool]$dir){
- $ptr=$M::AllocHGlobal(8);$sd=$Z
- try{
-  $M::WriteIntPtr($ptr,$Z)
-  Need ($N::GetSecurityInfo($h,1,7,$Z,$Z,$Z,$Z,$ptr) -eq 0) 'SECURITY_INFO'
-  $sd=$M::ReadIntPtr($ptr);Need ($sd -ne $Z) 'SECURITY_DESCRIPTOR'
-  $len=$N::GetSecurityDescriptorLength($sd);Need ($len -gt 0 -and $len -lt 65536) 'SECURITY_LENGTH'
-  $b=[byte[]]::new($len);$M::Copy($sd,$b,0,$len)
-  $a=[Security.AccessControl.RawSecurityDescriptor]::new($b,0);$w=Descriptor $dir
-  Need ($a.Owner.Value -eq $w.Owner.Value -and $a.Group.Value -eq $w.Group.Value) 'OWNER_GROUP'
-  Need (($a.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -ne 0) 'ACL_PROTECTED'
-  Need ($a.DiscretionaryAcl.Count -eq 3) 'ACE_COUNT'
-  for($i=0;$i -lt 3;$i++){
-   $x=$a.DiscretionaryAcl[$i];$y=$w.DiscretionaryAcl[$i]
-   Need ($x.AceType -eq $y.AceType -and $x.AceFlags -eq $y.AceFlags -and $x.AccessMask -eq $y.AccessMask -and $x.SecurityIdentifier.Value -eq $y.SecurityIdentifier.Value) 'ACL_EXACT'
-  }
- }finally{if($sd -ne $Z){Need ($N::LocalFree($sd) -eq $Z) 'SECURITY_FREE'};$M::FreeHGlobal($ptr)}
-}
-function Facts([IntPtr]$h,[bool]$dir){
- $buf=$M::AllocHGlobal(24)
- try{
-  Need ($N::GetFileInformationByHandleEx($h,9,$buf,8)) 'ATTRIBUTE_INFO'
-  $attr=$M::ReadInt32($buf,0);Need (($attr -band 1024) -eq 0 -and $M::ReadInt32($buf,4) -eq 0 -and (($attr -band 16) -ne 0) -eq $dir) 'PLAIN_TYPE'
-  Need ($N::GetFileInformationByHandleEx($h,18,$buf,24)) 'ID_INFO'
-  $b=[byte[]]::new(24);$M::Copy($buf,$b,0,24);$identity=[BitConverter]::ToString($b)
-  Need ($N::GetFileInformationByHandleEx($h,1,$buf,24)) 'STANDARD_INFO'
-  Need ($M::ReadByte($buf,20) -eq 0 -and ($M::ReadByte($buf,21) -ne 0) -eq $dir) 'PENDING_OR_TYPE'
-  return @{id=$identity;size=$M::ReadInt64($buf,8);links=$M::ReadInt32($buf,16)}
- }finally{$M::FreeHGlobal($buf)}
-}
-function OpenExisting([string]$p,[bool]$dir,[uint32]$access){
- $flags=[uint32]0x00200000;if($dir){$flags=[uint32]0x02200000}
- $h=$N::CreateFileW($p,$access,3,$Z,3,$flags,$Z);Need (Valid $h) 'OPEN_EXISTING';return $h
-}
-function ExactRetire([string]$p,[bool]$dir,[string]$identity,[int64]$size){
- $h=OpenExisting $p $dir 196736
- try{
-  $f=Facts $h $dir;Need ($f.id -ceq $identity) 'RETIRE_IDENTITY';CheckAcl $h $dir
-  if($dir){Need ([IO.Directory]::GetFileSystemEntries($p).Length -eq 0) 'RETIRE_NONEMPTY'}else{Need ($f.size -eq $size -and $f.links -eq 1) 'RETIRE_FILE_FACTS'}
-  $flag=$M::AllocHGlobal(1);try{$M::WriteByte($flag,1);Need ($N::SetFileInformationByHandle($h,4,$flag,1)) 'DISPOSITION'}finally{$M::FreeHGlobal($flag)}
- }finally{Close $h}
- Need (-not [IO.Directory]::Exists($p) -and -not [IO.File]::Exists($p)) 'RETIRE_ABSENCE'
-}
-$parent=$env:SYNTH_PARENT
-Need ([IO.Directory]::Exists($parent) -and [IO.Path]::IsPathRooted($parent)) 'PARENT'
-$root=[IO.Path]::Combine($parent,'fresh');$file=[IO.Path]::Combine($root,'synthetic.bin')
-Need (-not [IO.Directory]::Exists($root) -and -not [IO.File]::Exists($root)) 'FRESH_REQUIRED'
-$parentAcl=[IO.Directory]::GetAccessControl($parent).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]"Access, Owner, Group")
-$s=SecurityAttributes $true
-try {Need ($N::CreateDirectoryW($root,$s.sa)) 'CREATE_DIRECTORY';Need (-not $N::CreateDirectoryW($root,$s.sa)) 'DUPLICATE_CREATE'}finally{FreeAttributes $s}
-$h=OpenExisting $root $true 131200
-try {CheckAcl $h $true;$rootFacts=Facts $h $true}finally{Close $h}
-[Console]::WriteLine('CREATE_DIRECTORY_AND_ACL_OK')
-$s=SecurityAttributes $false
-try{$h=$N::CreateFileW($file,[uint32]3221225472,1,$s.sa,1,0x00200080,$Z);Need (Valid $h) 'CREATE_FILE_EXCLUSIVE'}finally{FreeAttributes $s}
-try{
- CheckAcl $h $false;$a=Facts $h $false;Need ($a.links -eq 1 -and $a.size -eq 0) 'FRESH_FILE_FACTS'
- $raw=[Text.Encoding]::ASCII.GetBytes('synthetic native bytes');$buf=$M::AllocHGlobal($raw.Length);$count=$M::AllocHGlobal(8)
- try{
-  $M::Copy($raw,0,$buf,$raw.Length);Need ($N::WriteFile($h,$buf,$raw.Length,$count,$Z) -and $M::ReadInt32($count) -eq $raw.Length) 'WRITE_EXACT'
-  Need ($N::FlushFileBuffers($h)) 'FLUSH';Need ($N::SetFilePointerEx($h,0,$count,0)) 'SEEK';Need ($N::ReadFile($h,$buf,$raw.Length,$count,$Z) -and $M::ReadInt32($count) -eq $raw.Length) 'READ_EXACT'
-  $got=[byte[]]::new($raw.Length);$M::Copy($buf,$got,0,$raw.Length);Need ([Convert]::ToBase64String($got) -ceq [Convert]::ToBase64String($raw)) 'CONTENT'
- }finally{$M::FreeHGlobal($count);$M::FreeHGlobal($buf)}
- $f=Facts $h $false;Need ($f.id -ceq $a.id -and $f.links -eq 1 -and $f.size -eq $raw.Length) 'FILE_ID_STABLE'
-}finally{Close $h}
-[Console]::WriteLine('CREATE_FILE_ACL_CONTENT_OK')
-$wrongRejected=$false;try{ExactRetire $file $false 'not-the-identity' $f.size}catch{if($_.Exception.Message -eq 'RETIRE_IDENTITY'){$wrongRejected=$true}else{throw}}
-Need ($wrongRejected -and [IO.File]::Exists($file)) 'WRONG_ID_REFUSAL'
-$nonemptyRejected=$false;try{ExactRetire $root $true $rootFacts.id 0}catch{if($_.Exception.Message -eq 'RETIRE_NONEMPTY'){$nonemptyRejected=$true}else{throw}}
-Need ($nonemptyRejected -and [IO.File]::Exists($file)) 'NONEMPTY_REFUSAL'
-[Console]::WriteLine('WRONG_ID_AND_NONEMPTY_REFUSAL_OK')
-ExactRetire $file $false $f.id $f.size;ExactRetire $root $true $rootFacts.id 0
-Need ([IO.Directory]::GetAccessControl($parent).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]"Access, Owner, Group") -ceq $parentAcl) 'PARENT_ACL_CHANGED'
-[Console]::WriteLine('EXACT_NONRECURSIVE_RETIRE_OK')
-[Console]::WriteLine('PS_NATIVE_PRIMITIVES_OK')
+RUN='HOSTED_PROTECTED_SYNTHETIC_750_LIFECYCLE_20261211'
+CORE = '\n$ErrorActionPreference=\'Stop\'\n$PSModuleAutoLoadingPreference=\'None\'\nfunction Need([bool]$v,[string]$why){ if(-not $v){throw $why} }\n$M=[Runtime.InteropServices.Marshal]\n$Z=[IntPtr]::Zero\n$Bad=[IntPtr]::new(-1)\n$system=[Environment]::SystemDirectory\nNeed ([IntPtr]::Size -eq 8 -and $PSVersionTable.PSEdition -eq \'Desktop\') \'HOST\'\n$id=[Security.Principal.WindowsIdentity]::GetCurrent()\ntry { $principal=[Security.Principal.WindowsPrincipal]::new($id); Need ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) \'ADMIN_TOKEN_REQUIRED\' } finally {$id.Dispose()}\n$an=[Reflection.AssemblyName]::new(\'SyntheticNativePrimitives\')\n$ab=[AppDomain]::CurrentDomain.DefineDynamicAssembly($an,[Reflection.Emit.AssemblyBuilderAccess]::Run)\n$tb=$ab.DefineDynamicModule(\'InMemory\').DefineType(\'NativePrimitives\',[Reflection.TypeAttributes]\'Public, Abstract, Sealed\')\nfunction Bind([string]$n,[string]$dll,[type]$ret,[type[]]$types){\n $b=$tb.DefinePInvokeMethod($n,[IO.Path]::Combine($system,$dll),[Reflection.MethodAttributes]\'Public, Static, PinvokeImpl\',[Reflection.CallingConventions]::Standard,$ret,$types,[Runtime.InteropServices.CallingConvention]::Winapi,[Runtime.InteropServices.CharSet]::Unicode)\n $b.SetImplementationFlags($b.GetMethodImplementationFlags() -bor [Reflection.MethodImplAttributes]::PreserveSig)\n}\nBind \'CreateDirectoryW\' \'kernel32.dll\' ([bool]) @([string],[IntPtr])\nBind \'CreateFileW\' \'kernel32.dll\' ([IntPtr]) @([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr])\nBind \'CloseHandle\' \'kernel32.dll\' ([bool]) @([IntPtr])\nBind \'GetFileInformationByHandleEx\' \'kernel32.dll\' ([bool]) @([IntPtr],[int],[IntPtr],[uint32])\nBind \'SetFileInformationByHandle\' \'kernel32.dll\' ([bool]) @([IntPtr],[int],[IntPtr],[uint32])\nBind \'WriteFile\' \'kernel32.dll\' ([bool]) @([IntPtr],[IntPtr],[uint32],[IntPtr],[IntPtr])\nBind \'ReadFile\' \'kernel32.dll\' ([bool]) @([IntPtr],[IntPtr],[uint32],[IntPtr],[IntPtr])\nBind \'SetFilePointerEx\' \'kernel32.dll\' ([bool]) @([IntPtr],[int64],[IntPtr],[uint32])\nBind \'FlushFileBuffers\' \'kernel32.dll\' ([bool]) @([IntPtr])\nBind \'GetSecurityInfo\' \'advapi32.dll\' ([uint32]) @([IntPtr],[int],[uint32],[IntPtr],[IntPtr],[IntPtr],[IntPtr],[IntPtr])\nBind \'GetSecurityDescriptorLength\' \'advapi32.dll\' ([uint32]) @([IntPtr])\nBind \'LocalFree\' \'kernel32.dll\' ([IntPtr]) @([IntPtr])\n$N=$tb.CreateType()\nfunction Valid([IntPtr]$h){return ($h -ne $Z -and $h -ne $Bad)}\nfunction Close([IntPtr]$h){Need ($N::CloseHandle($h)) \'HANDLE_CLOSE\'}\nfunction Descriptor([bool]$dir){\n $s=\'O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)\'\n if($dir){$s=\'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)\'}\n return [Security.AccessControl.RawSecurityDescriptor]::new($s)\n}\nfunction SecurityAttributes([bool]$dir){\n $d=Descriptor $dir; $bytes=[byte[]]::new($d.BinaryLength); $d.GetBinaryForm($bytes,0)\n $sd=$M::AllocHGlobal($bytes.Length); $sa=$M::AllocHGlobal(24)\n $M::Copy($bytes,0,$sd,$bytes.Length)\n $M::Copy([byte[]]::new(24),0,$sa,24)\n $M::WriteInt32($sa,0,24);$M::WriteIntPtr($sa,8,$sd)\n return @{sa=$sa;sd=$sd}\n}\nfunction FreeAttributes($s){$M::FreeHGlobal($s.sa);$M::FreeHGlobal($s.sd)}\nfunction CheckAcl([IntPtr]$h,[bool]$dir){\n $ptr=$M::AllocHGlobal(8);$sd=$Z\n try{\n  $M::WriteIntPtr($ptr,$Z)\n  Need ($N::GetSecurityInfo($h,1,7,$Z,$Z,$Z,$Z,$ptr) -eq 0) \'SECURITY_INFO\'\n  $sd=$M::ReadIntPtr($ptr);Need ($sd -ne $Z) \'SECURITY_DESCRIPTOR\'\n  $len=$N::GetSecurityDescriptorLength($sd);Need ($len -gt 0 -and $len -lt 65536) \'SECURITY_LENGTH\'\n  $b=[byte[]]::new($len);$M::Copy($sd,$b,0,$len)\n  $a=[Security.AccessControl.RawSecurityDescriptor]::new($b,0);$w=Descriptor $dir\n  Need ($a.Owner.Value -eq $w.Owner.Value -and $a.Group.Value -eq $w.Group.Value) \'OWNER_GROUP\'\n  Need (($a.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -ne 0) \'ACL_PROTECTED\'\n  Need ($a.DiscretionaryAcl.Count -eq 3) \'ACE_COUNT\'\n  for($i=0;$i -lt 3;$i++){\n   $x=$a.DiscretionaryAcl[$i];$y=$w.DiscretionaryAcl[$i]\n   Need ($x.AceType -eq $y.AceType -and $x.AceFlags -eq $y.AceFlags -and $x.AccessMask -eq $y.AccessMask -and $x.SecurityIdentifier.Value -eq $y.SecurityIdentifier.Value) \'ACL_EXACT\'\n  }\n }finally{if($sd -ne $Z){Need ($N::LocalFree($sd) -eq $Z) \'SECURITY_FREE\'};$M::FreeHGlobal($ptr)}\n}\nfunction Facts([IntPtr]$h,[bool]$dir){\n $buf=$M::AllocHGlobal(24)\n try{\n  Need ($N::GetFileInformationByHandleEx($h,9,$buf,8)) \'ATTRIBUTE_INFO\'\n  $attr=$M::ReadInt32($buf,0);Need (($attr -band 1024) -eq 0 -and $M::ReadInt32($buf,4) -eq 0 -and (($attr -band 16) -ne 0) -eq $dir) \'PLAIN_TYPE\'\n  Need ($N::GetFileInformationByHandleEx($h,18,$buf,24)) \'ID_INFO\'\n  $b=[byte[]]::new(24);$M::Copy($buf,$b,0,24);$identity=[BitConverter]::ToString($b)\n  Need ($N::GetFileInformationByHandleEx($h,1,$buf,24)) \'STANDARD_INFO\'\n  Need ($M::ReadByte($buf,20) -eq 0 -and ($M::ReadByte($buf,21) -ne 0) -eq $dir) \'PENDING_OR_TYPE\'\n  return @{id=$identity;size=$M::ReadInt64($buf,8);links=$M::ReadInt32($buf,16)}\n }finally{$M::FreeHGlobal($buf)}\n}\nfunction OpenExisting([string]$p,[bool]$dir,[uint32]$access){\n $flags=[uint32]0x00200000;if($dir){$flags=[uint32]0x02200000}\n $h=$N::CreateFileW($p,$access,3,$Z,3,$flags,$Z);Need (Valid $h) \'OPEN_EXISTING\';return $h\n}\nfunction ExactRetire([string]$p,[bool]$dir,[string]$identity,[int64]$size){\n $h=OpenExisting $p $dir 196736\n try{\n  $f=Facts $h $dir;Need ($f.id -ceq $identity) \'RETIRE_IDENTITY\';CheckAcl $h $dir\n  if($dir){Need ([IO.Directory]::GetFileSystemEntries($p).Length -eq 0) \'RETIRE_NONEMPTY\'}else{Need ($f.size -eq $size -and $f.links -eq 1) \'RETIRE_FILE_FACTS\'}\n  $flag=$M::AllocHGlobal(1);try{$M::WriteByte($flag,1);Need ($N::SetFileInformationByHandle($h,4,$flag,1)) \'DISPOSITION\'}finally{$M::FreeHGlobal($flag)}\n }finally{Close $h}\n Need (-not [IO.Directory]::Exists($p) -and -not [IO.File]::Exists($p)) \'RETIRE_ABSENCE\'\n}\n# Generic data-only lifecycle; configuration is bound by the caller, never a dispatch command.\nfunction ShaBytes([byte[]]$raw){$s=[Security.Cryptography.SHA256]::Create();try{return [BitConverter]::ToString($s.ComputeHash($raw)).Replace(\'-\',\'\').ToLowerInvariant()}finally{$s.Dispose()}}\nfunction Manifest([byte[]]$raw,[string]$pin,[int]$fileCount,[int]$dirCount,[int64]$totalBytes){\n Need ((ShaBytes $raw) -ceq $pin) \'MANIFEST_PIN\'\n $rows=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)\n $caseNames=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)\n $dirs=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)\n $dirCase=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)\n [void]$dirs.Add(\'.\');$total=[int64]0\n $lines=[Text.Encoding]::ASCII.GetString($raw).Split([char]10);Need ($lines.Length -eq $fileCount+1 -and $lines[-1] -ceq \'\') \'MANIFEST_LINES\'\n for($i=0;$i -lt $fileCount;$i++){\n  $c=$lines[$i].Split([char]124);Need ($c.Length -eq 3 -and $c[0].Length -le 240 -and $c[1] -cmatch \'^(0|[1-9][0-9]*)$\' -and $c[2] -cmatch \'^[0-9a-f]{64}$\') \'MANIFEST_ROW\'\n  $parts=$c[0].Split([char]47);$d=\'\'\n  for($j=0;$j -lt $parts.Length;$j++){\n   $part=$parts[$j];Need ($part -cmatch \'^[A-Za-z0-9_][A-Za-z0-9_.+-]*$\' -and -not $part.EndsWith(\'.\') -and $part.Split([char]46)[0] -notmatch \'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$\') \'MANIFEST_PATH\'\n   if($j -lt $parts.Length-1){if($d){$d+=\'/\'+$part}else{$d=$part};if($dirCase.ContainsKey($d)){Need ($dirCase[$d] -ceq $d) \'DIR_CASE_ALIAS\'}else{$dirCase.Add($d,$d)};[void]$dirs.Add($d)}\n  }\n  Need ($caseNames.Add($c[0])) \'FILE_CASE_ALIAS\';$size=[int64]$c[1];Need ($size -ge 0 -and $size -le 32000000) \'FILE_SIZE\';$total+=$size\n  $rows.Add($c[0],@{size=$size;sha=$c[2]})\n }\n Need ($rows.Count -eq $fileCount -and $dirs.Count -eq $dirCount -and $total -eq $totalBytes) \'MANIFEST_COUNTS\'\n foreach($d in $dirs){Need (-not $caseNames.Contains($d)) \'FILE_DIRECTORY_ALIAS\'}\n $fn=[string[]]::new($rows.Count);$rows.Keys.CopyTo($fn,0);[Array]::Sort($fn,[StringComparer]::Ordinal)\n $dn=[string[]]::new($dirs.Count);$dirs.CopyTo($dn);[Array]::Sort($dn,[StringComparer]::Ordinal)\n return @{rows=$rows;dirs=$dirs;fn=$fn;dn=$dn;total=$total}\n}\nfunction LocalPath([string]$root,[string]$n){if($n -ceq \'.\'){return $root};return [IO.Path]::Combine($root,$n.Replace(\'/\',\'\\\'))}\nfunction OpenLeaf([string]$p,[uint32]$access){$h=$N::CreateFileW($p,$access,1,$Z,3,0x00200000,$Z);Need (Valid $h) \'OPEN_LEAF\';return $h}\nfunction ReadExact([IntPtr]$h,[int64]$size){\n Need ($size -ge 0 -and $size -le 32000000) \'READ_BOUND\';$out=[byte[]]::new([int]$size);$buf=$M::AllocHGlobal(65536);$n=$M::AllocHGlobal(8)\n try{Need ($N::SetFilePointerEx($h,0,$n,0)) \'READ_SEEK\';$off=0\n  while($off -lt $size){$want=[int][Math]::Min(65536,$size-$off);Need ($N::ReadFile($h,$buf,$want,$n,$Z)) \'READ_FILE\';$got=$M::ReadInt32($n);Need ($got -gt 0 -and $got -le $want) \'READ_COUNT\';$M::Copy($buf,$out,$off,$got);$off+=$got}\n  return ,$out\n }finally{$M::FreeHGlobal($n);$M::FreeHGlobal($buf)}\n}\nfunction WriteExact([IntPtr]$h,[byte[]]$raw){\n $buf=$M::AllocHGlobal(65536);$n=$M::AllocHGlobal(4)\n try{$off=0;while($off -lt $raw.Length){$want=[Math]::Min(65536,$raw.Length-$off);$M::Copy($raw,$off,$buf,$want);Need ($N::WriteFile($h,$buf,$want,$n,$Z)) \'WRITE_FILE\';Need ($M::ReadInt32($n) -eq $want) \'WRITE_COUNT\';$off+=$want};Need ($N::FlushFileBuffers($h)) \'WRITE_FLUSH\'}finally{$M::FreeHGlobal($n);$M::FreeHGlobal($buf)}\n}\nfunction VerifyContent([IntPtr]$h,$row,[bool]$single){\n $a=Facts $h $false;Need ($a.size -eq $row.size -and $a.links -gt 0 -and (-not $single -or $a.links -eq 1)) \'CONTENT_FACTS\'\n $raw=ReadExact $h $a.size;Need ((ShaBytes $raw) -ceq $row.sha) \'CONTENT_HASH\';$b=Facts $h $false\n Need ($a.id -ceq $b.id -and $a.size -eq $b.size -and $a.links -eq $b.links) \'CONTENT_CHANGED\';return @{id=$a.id;raw=$raw}\n}\nfunction PinDirectory([string]$path,$pins){\n $h=OpenExisting $path $true 131200\n try{$f=Facts $h $true;[void]$pins.Add($h);return $f}catch{Close $h;throw}\n}\nfunction PinAncestors([string]$path,$pins){\n $all=[Collections.Generic.List[string]]::new();$p=[IO.DirectoryInfo]::new($path)\n while($null -ne $p){$all.Add($p.FullName);$p=$p.Parent}\n for($i=$all.Count-1;$i -ge 0;$i--){[void](PinDirectory $all[$i] $pins)}\n}\nfunction ClosePins($pins){$errors=0;while($pins.Count){$i=$pins.Count-1;$h=$pins[$i];$pins.RemoveAt($i);if(-not $N::CloseHandle($h)){$errors++}};Need ($errors -eq 0) \'PIN_CLOSE_FAILURE\'}\nfunction CreateProtectedDirectory([string]$p){\n $s=SecurityAttributes $true\n try{Need ($N::CreateDirectoryW($p,$s.sa)) \'EXCLUSIVE_DIRECTORY_CREATE\'}finally{FreeAttributes $s}\n $h=OpenExisting $p $true 131200\n try{CheckAcl $h $true;$f=Facts $h $true;return @{id=$f.id;h=$h}}catch{Close $h;throw}\n}\nfunction CreateProtectedFile([string]$p,[byte[]]$raw,$row){\n Need ($raw.Length -eq $row.size -and (ShaBytes $raw) -ceq $row.sha) \'INPUT_CONTENT\'\n $s=SecurityAttributes $false\n try{$h=$N::CreateFileW($p,[uint32]3221225472,1,$s.sa,1,0x00200080,$Z);Need (Valid $h) \'EXCLUSIVE_FILE_CREATE\'}finally{FreeAttributes $s}\n try{CheckAcl $h $false;$a=Facts $h $false;Need ($a.links -eq 1 -and $a.size -eq 0) \'NEW_FILE_FACTS\';WriteExact $h $raw;$b=VerifyContent $h $row $true;Need ($a.id -ceq $b.id) \'CREATED_ID_CHANGED\';return $b.id}finally{Close $h}\n}\nfunction CheckTree([string]$root,$man){\n $found=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);$queue=[Collections.Generic.Stack[string]]::new();$queue.Push($root);[void]$found.Add(\'.\')\n while($queue.Count){$dir=$queue.Pop();foreach($p in [IO.Directory]::EnumerateFileSystemEntries($dir)){\n  $n=$p.Substring($root.Length+1).Replace(\'\\\',\'/\');$a=[IO.File]::GetAttributes($p);Need (($a -band [IO.FileAttributes]::ReparsePoint) -eq 0) \'TREE_REPARSE\'\n  Need ($found.Add($n)) \'TREE_DUPLICATE\'\n  if(($a -band [IO.FileAttributes]::Directory) -ne 0){Need ($man.dirs.Contains($n)) \'UNEXPECTED_DIRECTORY\';$queue.Push($p)}else{Need ($man.rows.ContainsKey($n)) \'UNEXPECTED_FILE\'}\n  Need ($found.Count -le $man.rows.Count+$man.dirs.Count) \'TREE_COUNT_BOUND\'\n }}\n Need ($found.Count -eq $man.rows.Count+$man.dirs.Count) \'TREE_MISSING\';foreach($n in $man.fn){Need ($found.Contains($n)) \'TREE_MISSING_FILE\'};foreach($n in $man.dn){Need ($found.Contains($n)) \'TREE_MISSING_DIR\'}\n}\nfunction IdentityDigest($ledger,$man){\n $names=[string[]]::new($ledger.Count);$ledger.Keys.CopyTo($names,0);[Array]::Sort($names,[StringComparer]::Ordinal);$builder=[Text.StringBuilder]::new()\n foreach($n in $names){$parts=$ledger[$n].Split([char]45);Need ($parts.Length -eq 24) \'IDENTITY_BYTES\';$b=[byte[]]::new(24);for($i=0;$i -lt 24;$i++){$b[$i]=[Convert]::ToByte($parts[$i],16)};[void]$builder.Append($n+\'|\'+[BitConverter]::ToUInt64($b,0).ToString([Globalization.CultureInfo]::InvariantCulture)+\'|\'+[BitConverter]::ToString($b,8,16).Replace(\'-\',\'\').ToLowerInvariant()+"`n")}\n return ShaBytes ([Text.Encoding]::ASCII.GetBytes($builder.ToString()))\n}\nfunction CheckAll([string]$root,$man,$ledger){\n Need ($ledger.Count -eq $man.rows.Count+$man.dirs.Count) \'LEDGER_COUNT\';CheckTree $root $man\n $pins=[Collections.Generic.List[IntPtr]]::new()\n try{\n  foreach($n in $man.dn){$p=LocalPath $root $n;$h=OpenExisting $p $true 131200;[void]$pins.Add($h);CheckAcl $h $true;$f=Facts $h $true;Need ($f.id -ceq $ledger[$n]) \'DIR_ID_CHANGED\'}\n  foreach($n in $man.fn){$h=OpenLeaf (LocalPath $root $n) 2147483648;try{CheckAcl $h $false;$v=VerifyContent $h $man.rows[$n] $true;Need ($v.id -ceq $ledger[$n]) \'FILE_ID_CHANGED\'}finally{Close $h}}\n  CheckTree $root $man\n }finally{ClosePins $pins}\n}\nfunction AssertAbsent([string]$p){\n $parent=[IO.Path]::GetDirectoryName($p);$name=[IO.Path]::GetFileName($p)\n foreach($entry in [IO.Directory]::EnumerateFileSystemEntries($parent)){Need (-not [string]::Equals([IO.Path]::GetFileName($entry),$name,[StringComparison]::OrdinalIgnoreCase)) \'RETIRE_ENTRY_REMAINS\'}\n}\nfunction DisposeExact([IntPtr]$h){$flag=$M::AllocHGlobal(1);try{$M::WriteByte($flag,1);Need ($N::SetFileInformationByHandle($h,4,$flag,1)) \'EXACT_DISPOSITION\'}finally{$M::FreeHGlobal($flag)}}\nfunction RetireLeaf([string]$p,$row,[string]$id){\n $h=OpenLeaf $p 2147549184\n try{CheckAcl $h $false;$v=VerifyContent $h $row $true;Need ($v.id -ceq $id) \'RETIRE_LEAF_ID\';DisposeExact $h}finally{Close $h};AssertAbsent $p\n}\nfunction RetireDirectory([string]$p,[string]$id){\n $h=OpenExisting $p $true 196736\n try{CheckAcl $h $true;Need ((Facts $h $true).id -ceq $id) \'RETIRE_DIR_ID\';Need ([IO.Directory]::GetFileSystemEntries($p).Length -eq 0) \'RETIRE_DIR_NOT_EMPTY\';DisposeExact $h}finally{Close $h};AssertAbsent $p\n}\nfunction ParentSnapshot([string]$p){return [IO.Directory]::GetAccessControl($p).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]\'Access, Owner, Group\')}\nfunction RunPlacement($cfg){\n $script:phase=\'PREFLIGHT\';$parent=$cfg.parent;$root=$cfg.root;$source=$cfg.source\n Need ([IO.Path]::GetFullPath($parent) -ceq $parent -and [IO.Path]::GetFullPath($root) -ceq $root -and [IO.Path]::GetDirectoryName($root) -ceq $parent -and [IO.Path]::GetFullPath($source) -ceq $source) \'BOUND_PATHS\'\n Need (-not [string]::Equals($source,$root,[StringComparison]::OrdinalIgnoreCase) -and -not $source.StartsWith($root+\'\\\',[StringComparison]::OrdinalIgnoreCase) -and -not $root.StartsWith($source+\'\\\',[StringComparison]::OrdinalIgnoreCase)) \'PATH_OVERLAP\'\n $man=Manifest $cfg.manifest $cfg.manifestPin $cfg.files $cfg.dirs $cfg.bytes\n Need ($man.rows.ContainsKey($cfg.generated) -and (ShaBytes $cfg.generatedBytes) -ceq $man.rows[$cfg.generated].sha -and $cfg.generatedBytes.Length -eq $man.rows[$cfg.generated].size) \'GENERATED_PIN\'\n $ledger=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal);$unique=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)\n $pins=[Collections.Generic.List[IntPtr]]::new();$sourcePins=[Collections.Generic.List[IntPtr]]::new();$parentPins=[Collections.Generic.List[IntPtr]]::new();$retirePins=[Collections.Generic.List[IntPtr]]::new()\n try{\n  PinAncestors $parent $parentPins;$pf=Facts $parentPins[$parentPins.Count-1] $true;Need ($pf.id -ceq $cfg.parentId) \'PARENT_ID_CHANGED\';$baseline=ParentSnapshot $parent;AssertAbsent $root\n  PinAncestors $source $sourcePins;foreach($n in $man.dn){if($n -cne \'.\'){[void](PinDirectory (LocalPath $source $n) $sourcePins)}}\n  $script:phase=\'CREATING\';[Console]::WriteLine(\'PLACEMENT_INTENT=\'+$cfg.run)\n  foreach($n in $man.dn){$p=LocalPath $root $n;$v=CreateProtectedDirectory $p;[void]$pins.Add($v.h);Need ($unique.Add($v.id)) \'DUPLICATE_CREATED_ID\';$ledger.Add($n,$v.id)}\n  foreach($n in $man.fn){$row=$man.rows[$n]\n   if($n -ceq $cfg.generated){$raw=$cfg.generatedBytes}else{$h=OpenLeaf (LocalPath $source $n) 2147483648;try{$v=VerifyContent $h $row $false;$raw=$v.raw}finally{Close $h}}\n   $id=CreateProtectedFile (LocalPath $root $n) $raw $row;Need ($unique.Add($id)) \'DUPLICATE_CREATED_ID\';$ledger.Add($n,$id)\n  }\n  ClosePins $pins;ClosePins $sourcePins;ClosePins $parentPins\n  $script:phase=\'VERIFYING\';CheckAll $root $man $ledger;$digest=IdentityDigest $ledger $man\n  [Console]::WriteLine(\'PLACEMENT_READY files=\'+$man.rows.Count+\' dirs=\'+$man.dirs.Count+\' bytes=\'+$man.total+\' identity_sha256=\'+$digest)\n  $script:phase=\'WAIT_RETIRE\'\n  if($cfg.interactive){[Console]::WriteLine(\'Run the separately approved normal observer; type RETIRE only after its result. Other input retains the tree.\');Need ([Console]::ReadLine() -ceq \'RETIRE\') \'RETIRE_NOT_REQUESTED\'}\n  PinAncestors $parent $parentPins;Need ((Facts $parentPins[$parentPins.Count-1] $true).id -ceq $cfg.parentId -and (ParentSnapshot $parent) -ceq $baseline) \'PARENT_CHANGED_BEFORE_RETIRE\'\n  $script:phase=\'REVERIFYING\';CheckAll $root $man $ledger;Need ((IdentityDigest $ledger $man) -ceq $digest) \'LEDGER_CHANGED\'\n  # Retain every owned directory identity until its own exact retirement.\n  foreach($n in $man.dn){$h=OpenExisting (LocalPath $root $n) $true 131200;[void]$retirePins.Add($h);CheckAcl $h $true;Need ((Facts $h $true).id -ceq $ledger[$n]) \'RETIRE_PIN_CHANGED\'}\n  [Console]::WriteLine(\'RETIRE_INTENT identity_sha256=\'+$digest);$script:phase=\'RETIRING\'\n  foreach($n in $man.fn){RetireLeaf (LocalPath $root $n) $man.rows[$n] $ledger[$n]}\n  for($i=$man.dn.Length-1;$i -ge 0;$i--){$n=$man.dn[$i];$h=$retirePins[$i];Need ((Facts $h $true).id -ceq $ledger[$n]) \'RETIRE_DIR_PIN_CHANGED\';$retirePins.RemoveAt($i);Close $h;RetireDirectory (LocalPath $root $n) $ledger[$n]}\n  AssertAbsent $root;Need ((Facts $parentPins[$parentPins.Count-1] $true).id -ceq $cfg.parentId -and (ParentSnapshot $parent) -ceq $baseline) \'PARENT_CHANGED_AFTER_RETIRE\';ClosePins $parentPins\n  $script:phase=\'RETIRED\';[Console]::WriteLine(\'PLACEMENT_RETIRED files=\'+$man.rows.Count+\' dirs=\'+$man.dirs.Count+\' identity_sha256=\'+$digest+\' parent_unchanged=true\')\n }finally{try{ClosePins $retirePins}finally{try{ClosePins $pins}finally{try{ClosePins $sourcePins}finally{ClosePins $parentPins}}}}\n}\n'
+DRIVER = r'''
+$parent=$env:SYNTH_PARENT;$source=$env:SYNTH_SOURCE;$root=[IO.Path]::Combine($parent,'fresh')
+$h=OpenExisting $parent $true 131200;try{$parentId=(Facts $h $true).id}finally{Close $h}
+$cfg=@{run='HOSTED_SYNTHETIC_LIFECYCLE';parent=$parent;parentId=$parentId;root=$root;source=$source;manifest=[IO.File]::ReadAllBytes($env:SYNTH_MANIFEST);manifestPin=$env:SYNTH_MANIFEST_SHA;files=750;dirs=55;bytes=[int64]$env:SYNTH_BYTES;generated='generated.cfg';generatedBytes=[Text.Encoding]::ASCII.GetBytes("synthetic generated`n");interactive=$false}
+try{RunPlacement $cfg;Need ($script:phase -ceq 'RETIRED') 'NOT_RETIRED';[Console]::WriteLine('SYNTHETIC_LIFECYCLE_OK')}catch{[Console]::WriteLine('LIFECYCLE_HOLD phase='+$script:phase+' error='+$_.Exception.Message);throw}
 '''
+LOADER=r'''
+$ErrorActionPreference='Stop';$PSModuleAutoLoadingPreference='None'
+$b=[IO.File]::ReadAllBytes($env:SYNTH_SCRIPT);$s=[Security.Cryptography.SHA256]::Create();try{$hash=[BitConverter]::ToString($s.ComputeHash($b)).Replace('-','').ToLowerInvariant()}finally{$s.Dispose()}
+if($hash -cne $env:SYNTH_SCRIPT_SHA){throw 'SCRIPT_PIN'}
+& ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString($b)))
+'''
+def sha(b):return hashlib.sha256(b).hexdigest()
 def need(ok,why):
     if not ok:raise RuntimeError(why)
 def main():
@@ -135,15 +24,27 @@ def main():
     k=C.WinDLL('kernel32.dll',winmode=0x800,use_last_error=True);f=k.GetSystemDirectoryW;f.argtypes=[C.c_wchar_p,C.c_uint32];f.restype=C.c_uint32
     b=C.create_unicode_buffer(32768);n=f(b,len(b));need(0<n<len(b),'SYSTEM_DIR')
     system=pathlib.Path(b.value);ps=system/'WindowsPowerShell'/'v1.0'/'powershell.exe';need(ps.is_file(),'SYSTEM_POWERSHELL')
-    parent=pathlib.Path(tempfile.mkdtemp(prefix='protected-primitive-')).resolve(strict=True)
-    env={'SystemRoot':str(system.parent),'WINDIR':str(system.parent),'PATH':str(system),'TEMP':str(parent),'TMP':str(parent),'SYNTH_PARENT':str(parent),'PSModulePath':str(ps.parent/'Modules')}
-    cmd=[str(ps),'-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',base64.b64encode(PS.encode('utf-16le')).decode('ascii')]
-    result=subprocess.run(cmd,env=env,cwd=parent,stdin=subprocess.DEVNULL,capture_output=True,timeout=60)
-    print('NATIVE_PS_STDOUT '+result.stdout.decode(errors='replace')[:4000],flush=True)
-    print('NATIVE_PS_STDERR '+result.stderr.decode(errors='replace')[:4000],flush=True)
-    need(result.returncode==0 and b'PS_NATIVE_PRIMITIVES_OK' in result.stdout,'NATIVE_POWERSHELL_RESULT')
-    need(not list(parent.iterdir()),'RESIDUAL');parent.rmdir();need(not parent.exists(),'PARENT_RETIRE')
-    return {'run':RUN,'status':'PASS','classification':'HOSTED_SYNTHETIC_NATIVE_POWERSHELL_PRIMITIVES_ONLY','ps_source_sha256':hashlib.sha256(PS.encode()).hexdigest(),'source_sha256':hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),'scratch_removed':True,'python':sys.version.split()[0],'core_changed':False,'candidate_executed':False,'normal_token_denial_proven':False,'production_authority':False}
+    scratch=pathlib.Path(tempfile.mkdtemp(prefix='synthetic-placement-')).resolve(strict=True);parent=scratch/'parent';source=scratch/'source';parent.mkdir();source.mkdir()
+    expected={};dirs=[source/f'd{i:02d}' for i in range(54)]
+    for p in dirs:p.mkdir()
+    for i in range(749):
+        p=dirs[i%54]/f'f{i:03d}.bin';size=0 if i==0 else 2_000_000 if i==1 else 40000+(i%1024)
+        raw=bytes([i%251])*size;p.write_bytes(raw);expected[p.relative_to(source).as_posix()]={'size':size,'sha':sha(raw)}
+    generated=b'synthetic generated\n';expected['generated.cfg']={'size':len(generated),'sha':sha(generated)}
+    raw=''.join(f"{p}|{v['size']}|{v['sha']}\n" for p,v in sorted(expected.items())).encode('ascii');manifest=scratch/'manifest.txt';manifest.write_bytes(raw)
+    script=scratch/'synthetic.ps1';script_raw=(CORE+DRIVER).encode('utf-8');script.write_bytes(script_raw);total=sum(x['size'] for x in expected.values())
+    env={'SystemRoot':str(system.parent),'WINDIR':str(system.parent),'PATH':str(system),'TEMP':str(scratch),'TMP':str(scratch),'PSModulePath':str(ps.parent/'Modules'),'SYNTH_PARENT':str(parent),'SYNTH_SOURCE':str(source),'SYNTH_MANIFEST':str(manifest),'SYNTH_MANIFEST_SHA':sha(raw),'SYNTH_BYTES':str(total),'SYNTH_SCRIPT':str(script),'SYNTH_SCRIPT_SHA':sha(script_raw)}
+    cmd=[str(ps),'-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',base64.b64encode(LOADER.encode('utf-16le')).decode('ascii')]
+    r=subprocess.run(cmd,env=env,cwd=scratch,stdin=subprocess.DEVNULL,capture_output=True,timeout=120)
+    print('NATIVE_LIFECYCLE_STDOUT '+r.stdout.decode(errors='replace')[:4000],flush=True);print('NATIVE_LIFECYCLE_STDERR '+r.stderr.decode(errors='replace')[:4000],flush=True)
+    need(r.returncode==0 and b'SYNTHETIC_LIFECYCLE_OK' in r.stdout and b'PLACEMENT_RETIRED' in r.stdout,'LIFECYCLE_RESULT');need(not list(parent.iterdir()),'RESIDUAL')
+    # Retire only original synthetic source files after their exact bytes are checked.
+    found={p.relative_to(source).as_posix() for p in source.rglob('*') if p.is_file()};need(found==set(expected)-{'generated.cfg'},'SOURCE_SET')
+    for rel in sorted(found):
+        p=source/rel;need(p.is_file() and not p.is_symlink() and p.stat().st_size==expected[rel]['size'] and sha(p.read_bytes())==expected[rel]['sha'],'SOURCE_UNCHANGED');p.unlink()
+    for d in dirs:d.rmdir()
+    source.rmdir();parent.rmdir();need(script.read_bytes()==script_raw and manifest.read_bytes()==raw,'CONTROL_UNCHANGED');script.unlink();manifest.unlink();scratch.rmdir();need(not scratch.exists(),'SCRATCH_REMOVED')
+    return {'run':RUN,'status':'PASS','classification':'HOSTED_SYNTHETIC_FULL_DATA_PLACEMENT_RETIRE_ONLY','core_sha256':sha(CORE.encode()),'source_sha256':sha(pathlib.Path(__file__).read_bytes()),'files':750,'directories_including_root':55,'synthetic_bytes':total,'source_unchanged':True,'scratch_removed':True,'normal_token_denial_proven':False,'production_authority':False,'core_changed':False,'candidate_executed':False}
 if __name__=='__main__':
     try:out=main()
     except Exception as e:out={'run':RUN,'status':'HOLD','failure':type(e).__name__+':'+str(e)[:250],'core_changed':False,'candidate_executed':False}
